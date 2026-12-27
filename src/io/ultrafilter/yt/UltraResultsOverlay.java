@@ -66,6 +66,45 @@ public class UltraResultsOverlay {
     private static final int TXT = Color.parseColor("#F1F1F1");
     private static final int MUTED = Color.parseColor("#AAAAAA");
 
+    /** In-process state preserved across video playback so filter + infinite scroll + pixel position never reset! */
+    public static class SavedState {
+        public FilterSpec spec;
+        public InnerTubeClient.SearchSession session;
+        public List<VideoItem> rawResults = new ArrayList<>();
+        public List<VideoItem> displayed = new ArrayList<>();
+        public int scrollIndex = 0;
+        public int scrollTop = 0;
+        public boolean showReturnChip = false;
+        public final java.util.Set<String> viewedIds = new java.util.HashSet<>();
+    }
+
+    private static volatile SavedState sSaved = null;
+    private static final java.util.Set<String> sSessionViewed = new java.util.HashSet<>();
+
+    public static boolean hasSavedState() {
+        return sSaved != null && !sSaved.displayed.isEmpty();
+    }
+
+    public static boolean shouldShowReturnChip() {
+        return sSaved != null && sSaved.showReturnChip && !sSaved.displayed.isEmpty();
+    }
+
+    public static int getSavedCount() {
+        return sSaved != null ? sSaved.displayed.size() : 0;
+    }
+
+    public static void dismissReturnChip() {
+        if (sSaved != null) sSaved.showReturnChip = false;
+    }
+
+    public static void resumeSaved(Activity host) {
+        if (host == null || host.isFinishing() || !hasSavedState()) return;
+        SavedState snap = sSaved;
+        snap.showReturnChip = false;
+        MainHook.syncReturnChip(host, false);
+        new UltraResultsOverlay(host, snap.spec).openWithState(snap);
+    }
+
     private final Activity host;
     private final Store store;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -100,7 +139,8 @@ public class UltraResultsOverlay {
 
     public static void show(Activity host, FilterSpec spec, boolean autoRun) {
         if (host == null || host.isFinishing()) return;
-        new UltraResultsOverlay(host, spec).open(autoRun);
+        MainHook.syncReturnChip(host, false);
+        new UltraResultsOverlay(host, spec).open(autoRun, null);
     }
 
     private UltraResultsOverlay(Activity host, FilterSpec initial) {
@@ -116,7 +156,11 @@ public class UltraResultsOverlay {
         };
     }
 
-    private void open(boolean autoRun) {
+    private void openWithState(SavedState restore) {
+        open(false, restore);
+    }
+
+    private void open(boolean autoRun, final SavedState restore) {
         dialog = new Dialog(host, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window w = dialog.getWindow();
@@ -263,14 +307,61 @@ public class UltraResultsOverlay {
         root.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         dialog.setContentView(root);
-        dialog.setOnDismissListener(d -> cleanupExecutors());
+        dialog.setOnCancelListener(d -> captureState(false));
+        dialog.setOnDismissListener(d -> {
+            if (!leavingForPlayback) {
+                captureState(false);
+            }
+            cleanupExecutors();
+        });
         dialog.show();
 
-        refreshLensBar();
-        refreshActiveChips();
-        if (autoRun && (!currentSpec.query.trim().isEmpty() || !etSearch.getText().toString().trim().isEmpty())) {
-            startNewSearch();
+        if (restore != null) {
+            this.currentSpec = restore.spec != null ? restore.spec.copy() : new FilterSpec();
+            this.session = restore.session;
+            this.rawResults = new ArrayList<>(restore.rawResults);
+            this.displayed = new ArrayList<>(restore.displayed);
+            if (restore.viewedIds != null) sSessionViewed.addAll(restore.viewedIds);
+            etSearch.setText(QueryDslParser.toDsl(currentSpec));
+            refreshLensBar();
+            refreshActiveChips();
+            adapter.notifyDataSetChanged();
+            if (session != null && session.hasMore) {
+                footerSpinner.setVisibility(View.GONE);
+                footerText.setText("Scroll for more");
+            } else {
+                footerSpinner.setVisibility(View.GONE);
+                footerText.setText(displayed.isEmpty() ? "No matching videos found" : "End of results");
+            }
+            final int idx = restore.scrollIndex;
+            final int top = restore.scrollTop;
+            listView.post(() -> listView.setSelectionFromTop(idx, top));
+        } else {
+            refreshLensBar();
+            refreshActiveChips();
+            if (autoRun && (!currentSpec.query.trim().isEmpty() || !etSearch.getText().toString().trim().isEmpty())) {
+                startNewSearch();
+            }
         }
+    }
+
+    private boolean leavingForPlayback = false;
+
+    private void captureState(boolean showReturnChip) {
+        if (displayed == null || displayed.isEmpty()) return;
+        SavedState st = new SavedState();
+        st.spec = currentSpec.copy();
+        st.session = session;
+        st.rawResults = new ArrayList<>(rawResults);
+        st.displayed = new ArrayList<>(displayed);
+        st.showReturnChip = showReturnChip;
+        st.viewedIds.addAll(sSessionViewed);
+        if (listView != null) {
+            st.scrollIndex = listView.getFirstVisiblePosition();
+            View first = listView.getChildAt(0);
+            st.scrollTop = first != null ? first.getTop() : 0;
+        }
+        sSaved = st;
     }
 
     private void openFullFilterDialog() {
@@ -585,8 +676,19 @@ public class UltraResultsOverlay {
     }
 
     private void playInRevanced(String url, String videoId) {
-        if (videoId != null && !videoId.isEmpty()) store.markWatched(videoId);
-        dismissClean();
+        if (videoId != null && !videoId.isEmpty()) {
+            store.markWatched(videoId);
+            sSessionViewed.add(videoId);
+        }
+        // Save exact scroll position, loaded infinite-scroll session & filters BEFORE hiding!
+        leavingForPlayback = true;
+        captureState(true);
+        cancelFlag.set(true);
+        try {
+            if (dialog != null && dialog.isShowing()) dialog.dismiss();
+        } catch (Throwable ignored) {}
+        MainHook.syncReturnChip(host, true);
+
         Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
         i.setPackage(host.getPackageName());
         i.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -598,6 +700,9 @@ public class UltraResultsOverlay {
     }
 
     private void dismissClean() {
+        leavingForPlayback = false;
+        captureState(false);
+        MainHook.syncReturnChip(host, false);
         cancelFlag.set(true);
         try {
             if (dialog != null && dialog.isShowing()) dialog.dismiss();
@@ -781,8 +886,11 @@ public class UltraResultsOverlay {
                 h.dur.setVisibility(View.GONE);
             }
 
+            boolean viewed = v.id != null && sSessionViewed.contains(v.id);
             h.title.setText(v.title);
+            h.title.setTextColor(viewed ? Color.parseColor("#9A9A9A") : TXT);
             StringBuilder stats = new StringBuilder();
+            if (viewed) stats.append("Viewed • ");
             if (!v.channelName.isEmpty()) stats.append(v.channelName);
             if (v.verified) stats.append(" ✓");
             if (v.viewCount >= 0) {

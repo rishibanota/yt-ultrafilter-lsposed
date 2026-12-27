@@ -65,6 +65,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final String INJECT_TAG = "yt_uf_dialog_injected_v2";
     private static final String PILL_TAG = "yt_ultrafilter_pill_v2";
+    private static final String RETURN_CHIP_TAG = "yt_uf_return_chip_v24";
 
     private static volatile String sLastCapturedQuery = "";
     private static volatile WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
@@ -123,6 +124,8 @@ public class MainHook implements IXposedHookLoadPackage {
                         // Floating pill is OFF by default in v2.0! Only show if user turned it on.
                         Store st = new Store(act);
                         syncPillVisibility(act, st.isPillEnabled());
+                        // Show temporary "↩ Results" chip ONLY when returning from a video opened via Ultra Filters!
+                        syncReturnChip(act, UltraResultsOverlay.shouldShowReturnChip());
                     }
                 } catch (Throwable ignored) {}
             }
@@ -242,6 +245,21 @@ public class MainHook implements IXposedHookLoadPackage {
         statusBadge.setPadding(dp(hostAct, 8), dp(hostAct, 2), dp(hostAct, 8), dp(hostAct, 2));
         hdr.addView(statusBadge);
         card.addView(hdr);
+
+        // One-tap Resume banner if user has saved results/scroll position from before!
+        if (UltraResultsOverlay.hasSavedState()) {
+            TextView resumeBtn = makeSmallChip(hostAct,
+                    "↩ Resume Last Results (" + UltraResultsOverlay.getSavedCount() + " videos, exact scroll)",
+                    "#1F3B5C", "#8CD0FF");
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0, dp(hostAct, 8), 0, dp(hostAct, 2));
+            resumeBtn.setOnClickListener(v -> {
+                try { dlg.dismiss(); } catch (Throwable ignored) {}
+                UltraResultsOverlay.resumeSaved(hostAct);
+            });
+            card.addView(resumeBtn, rlp);
+        }
 
         // Quick Mode / Lens pills row
         HorizontalScrollView lensScroll = new HorizontalScrollView(hostAct);
@@ -571,6 +589,68 @@ public class MainHook implements IXposedHookLoadPackage {
             return false;
         });
         decor.addView(pill);
+    }
+
+    /**
+     * Compact temporary "↩ Results (N)  ×" return pill shown ONLY while watching
+     * a video opened from Ultra Filters — tapping it restores the EXACT filter,
+     * infinite-loaded videos, and pixel scroll position instantaneously!
+     */
+    public static void syncReturnChip(Activity act, boolean show) {
+        if (act == null || act.isFinishing() || act.getWindow() == null) return;
+        final ViewGroup decor = (ViewGroup) act.getWindow().getDecorView();
+        decor.post(() -> {
+            try {
+                View existing = decor.findViewWithTag(RETURN_CHIP_TAG);
+                if (!show || !UltraResultsOverlay.shouldShowReturnChip()) {
+                    if (existing != null) decor.removeView(existing);
+                    return;
+                }
+                if (existing != null) {
+                    TextView label = existing.findViewWithTag("ret_lbl");
+                    if (label != null) label.setText("↩ Results (" + UltraResultsOverlay.getSavedCount() + ")");
+                    existing.bringToFront();
+                    existing.setVisibility(View.VISIBLE);
+                    return;
+                }
+
+                LinearLayout chip = new LinearLayout(act);
+                chip.setTag(RETURN_CHIP_TAG);
+                chip.setOrientation(LinearLayout.HORIZONTAL);
+                chip.setGravity(Gravity.CENTER_VERTICAL);
+                chip.setElevation(dp(act, 10));
+                chip.setBackground(roundRect(act, "#E61F3B5C", 20, "#993EA6FF", 1f));
+                chip.setPadding(dp(act, 12), dp(act, 7), dp(act, 8), dp(act, 7));
+
+                TextView lbl = new TextView(act);
+                lbl.setTag("ret_lbl");
+                lbl.setText("↩ Results (" + UltraResultsOverlay.getSavedCount() + ")");
+                lbl.setTextColor(Color.WHITE);
+                lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                lbl.setTypeface(Typeface.DEFAULT_BOLD);
+                chip.addView(lbl);
+
+                TextView close = new TextView(act);
+                close.setText("  ×");
+                close.setTextColor(Color.parseColor("#B0D8FF"));
+                close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+                close.setTypeface(Typeface.DEFAULT_BOLD);
+                close.setPadding(dp(act, 4), 0, dp(act, 4), 0);
+                close.setOnClickListener(v -> {
+                    UltraResultsOverlay.dismissReturnChip();
+                    decor.removeView(chip);
+                });
+                chip.addView(close);
+
+                lbl.setOnClickListener(v -> UltraResultsOverlay.resumeSaved(act));
+
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.gravity = Gravity.BOTTOM | Gravity.START;
+                lp.setMargins(dp(act, 14), 0, 0, dp(act, 76));
+                decor.addView(chip, lp);
+            } catch (Throwable ignored) {}
+        });
     }
 
     // ---- Reflection & layout helpers ----
