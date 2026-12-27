@@ -19,6 +19,7 @@ public class VideoItem {
     public String channelName = "";
     public String channelId = "";
     public String channelHandle = "";
+    public String channelAvatarUrl = "";
     public long subscriberCount = -1L;
     public boolean verified = false;
 

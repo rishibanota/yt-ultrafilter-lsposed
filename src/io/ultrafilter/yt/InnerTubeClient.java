@@ -60,8 +60,31 @@ public class InnerTubeClient {
     public static class SearchOutput {
         public final List<VideoItem> allRaw = new ArrayList<>();
         public final List<VideoItem> matched = new ArrayList<>();
+        public final List<VideoItem> newlyAdded = new ArrayList<>();
+        public boolean hasMore = false;
         public String error = "";
         public boolean cancelled = false;
+    }
+
+    /** Persistent pagination session enabling true infinite scrolling via InnerTube continuations. */
+    public static class SearchSession {
+        public final FilterSpec spec;
+        public final String serverQuery;
+        public final String sp;
+        public final String hl;
+        public final String gl;
+        public String continuation = null;
+        public boolean hasMore = true;
+        public int pagesFetched = 0;
+        public final Map<String, VideoItem> seen = new LinkedHashMap<>();
+
+        public SearchSession(FilterSpec spec) {
+            this.spec = spec.copy();
+            this.serverQuery = this.spec.buildServerQuery();
+            this.sp = this.spec.buildSpParam();
+            this.hl = this.spec.langHl.trim().isEmpty() ? "en" : this.spec.langHl.trim();
+            this.gl = this.spec.regionGl.trim().isEmpty() ? "US" : this.spec.regionGl.trim().toUpperCase(Locale.ROOT);
+        }
     }
 
     public static void clearCaches() {
@@ -70,54 +93,73 @@ public class InnerTubeClient {
         CAP_CACHE.clear();
     }
 
-    public SearchOutput executeSearch(
-            FilterSpec spec,
+    /**
+     * Fetch the next batch of continuation pages for infinite scrolling.
+     * Enriches (Deep Scan / Subs / Captions) ONLY newly fetched candidates.
+     */
+    public SearchOutput fetchNextBatch(
+            SearchSession session,
+            int maxPagesThisBatch,
+            int minNewMatchesGoal,
             Set<String> globalBlocked,
             Set<String> watchedIds,
             AtomicBoolean cancelFlag,
             ProgressListener listener
     ) {
         SearchOutput out = new SearchOutput();
-        String serverQuery = spec.buildServerQuery();
-        if (serverQuery.isEmpty()) {
+        if (session.serverQuery.isEmpty()) {
             out.error = "Enter a search query first";
+            session.hasMore = false;
             return out;
         }
-        String sp = spec.buildSpParam();
-        String hl = spec.langHl.trim().isEmpty() ? "en" : spec.langHl.trim();
-        String gl = spec.regionGl.trim().isEmpty() ? "US" : spec.regionGl.trim().toUpperCase(Locale.ROOT);
+        if (!session.hasMore) {
+            out.allRaw.addAll(session.seen.values());
+            out.hasMore = false;
+            return out;
+        }
 
-        ResultEvaluator evaluator = new ResultEvaluator(spec, globalBlocked, watchedIds);
-        Map<String, VideoItem> unique = new LinkedHashMap<>();
-        String continuation = null;
+        ResultEvaluator evaluator = new ResultEvaluator(session.spec, globalBlocked, watchedIds);
+        List<VideoItem> batchRaw = new ArrayList<>();
+        boolean doDeep = session.spec.needsDeepScan();
+        boolean doSubs = session.spec.needsSubs();
+        boolean doCaps = session.spec.needsCaptions();
+        int batchNewMatchedCount = 0;
 
         try {
-            int pages = Math.max(1, Math.min(10, spec.maxPages));
-            for (int page = 1; page <= pages; page++) {
+            int allowedPages = Math.max(1, Math.min(6, maxPagesThisBatch));
+            for (int i = 0; i < allowedPages; i++) {
                 if (cancelFlag.get()) { out.cancelled = true; break; }
-                listener.onProgress("Scanning page " + page + "/" + pages + "…", out.matched, unique.size());
-
-                JSONObject body = new JSONObject();
-                body.put("context", buildWebContext(hl, gl));
-                if (continuation == null) {
-                    body.put("query", serverQuery);
-                    if (!sp.isEmpty()) body.put("params", sp);
-                } else {
-                    body.put("continuation", continuation);
+                if (session.pagesFetched > 0 && (session.continuation == null || session.continuation.isEmpty())) {
+                    session.hasMore = false;
+                    break;
                 }
 
-                String resp = httpPostJson(SEARCH_URL, body.toString(), hl, gl);
+                if (listener != null) {
+                    listener.onProgress(session.pagesFetched == 0 ? "Loading…" : "Loading more…", out.matched, session.seen.size());
+                }
+
+                JSONObject body = new JSONObject();
+                body.put("context", buildWebContext(session.hl, session.gl));
+                if (session.continuation == null || session.continuation.isEmpty()) {
+                    body.put("query", session.serverQuery);
+                    if (!session.sp.isEmpty()) body.put("params", session.sp);
+                } else {
+                    body.put("continuation", session.continuation);
+                }
+
+                String resp = httpPostJson(SEARCH_URL, body.toString(), session.hl, session.gl);
                 JSONObject json = new JSONObject(resp);
+                session.pagesFetched++;
 
                 List<VideoItem> pageItems = new ArrayList<>();
                 String[] nextCont = new String[]{null};
                 extractItemsRecursive(json, pageItems, nextCont);
 
+                int newOnThisPage = 0;
                 for (VideoItem item : pageItems) {
                     if (item.id == null || item.id.isEmpty()) continue;
                     String key = item.kind + ":" + item.id;
-                    if (!unique.containsKey(key)) {
-                        // Reuse cached deep scan fields if already fetched before
+                    if (!session.seen.containsKey(key)) {
                         VideoItem cached = DEEP_CACHE.get(item.id);
                         if (cached != null) mergeDeepInto(item, cached);
                         if (item.subscriberCount < 0 && !item.channelId.isEmpty() && SUB_CACHE.containsKey(item.channelId)) {
@@ -128,49 +170,55 @@ public class InnerTubeClient {
                             item.captionHits = new ArrayList<>(CAP_CACHE.get(item.id));
                             item.captionsScanned = true;
                         }
-                        unique.put(key, item);
+                        session.seen.put(key, item);
+                        batchRaw.add(item);
+                        newOnThisPage++;
                     }
                 }
 
-                continuation = nextCont[0];
-                // Quick preview pass before deep scan
-                if (!spec.needsDeepScan() && !spec.needsSubs()) {
-                    out.matched.clear();
-                    for (VideoItem v : unique.values()) {
-                        if (evaluator.matches(v)) out.matched.add(v);
-                    }
-                    evaluator.sortResults(out.matched);
-                    listener.onProgress("Page " + page + "/" + pages + " • " + out.matched.size() + " matches", out.matched, unique.size());
+                // Avoid getting stuck if YouTube returns the exact same continuation token
+                String nc = nextCont[0];
+                if (nc == null || nc.isEmpty() || nc.equals(session.continuation) || newOnThisPage == 0) {
+                    session.continuation = null;
+                    session.hasMore = false;
+                } else {
+                    session.continuation = nc;
+                    session.hasMore = true;
                 }
-                if (continuation == null || continuation.isEmpty()) break;
+
+                // Stream fast non-deep results immediately as each page arrives
+                if (!doDeep && !doSubs && !doCaps) {
+                    for (VideoItem v : pageItems) {
+                        if (batchRaw.contains(v) && evaluator.matches(v)) {
+                            batchNewMatchedCount++;
+                        }
+                    }
+                    if (minNewMatchesGoal > 0 && batchNewMatchedCount >= minNewMatchesGoal) break;
+                } else if (batchRaw.size() >= 30 && i >= 0) {
+                    // Enough candidates for a crisp parallel deep-scan batch
+                    break;
+                }
+
+                if (!session.hasMore) break;
             }
         } catch (Exception e) {
-            if (unique.isEmpty()) {
-                out.error = "Network/Search error: " + e.getMessage();
+            if (session.seen.isEmpty()) {
+                out.error = "Unable to load results: " + e.getMessage();
                 return out;
             }
         }
 
-        out.allRaw.addAll(unique.values());
-
-        // Deep scan enrichment (parallel pool)
-        boolean doDeep = spec.needsDeepScan();
-        boolean doSubs = spec.needsSubs();
-        boolean doCaps = spec.needsCaptions();
-
-        if ((doDeep || doSubs || doCaps) && !cancelFlag.get()) {
-            // Pre-filter obvious mismatches (type / excluded words / title / minViews / duration) to save HTTP calls!
+        // Parallel enrichment ONLY for newly discovered candidates in this batch
+        if ((doDeep || doSubs || doCaps) && !batchRaw.isEmpty() && !cancelFlag.get()) {
             List<VideoItem> candidates = new ArrayList<>();
-            for (VideoItem v : out.allRaw) {
+            for (VideoItem v : batchRaw) {
                 evaluator.computeMetrics(v);
                 if (("video".equals(v.kind) || "short".equals(v.kind) || "live".equals(v.kind) || "upcoming".equals(v.kind))
-                        && passesPreFilter(v, spec)) {
+                        && passesPreFilter(v, session.spec)) {
                     candidates.add(v);
                 }
             }
-            // Limit huge batches gently for mobile speed & battery
-            int limit = Math.min(candidates.size(), 90);
-            candidates = candidates.subList(0, limit);
+            if (candidates.size() > 45) candidates = candidates.subList(0, 45);
 
             ExecutorService pool = Executors.newFixedThreadPool(6);
             AtomicInteger done = new AtomicInteger(0);
@@ -181,19 +229,13 @@ public class InnerTubeClient {
                 futures.add(pool.submit(() -> {
                     if (cancelFlag.get()) return;
                     try {
-                        if (doDeep && !v.deepScanned) {
-                            deepScanVideo(v, hl, gl);
-                        }
-                        if (doSubs && !v.subsScanned && !v.channelId.isEmpty()) {
-                            fetchChannelSubs(v, hl, gl);
-                        }
-                        if (doCaps && !v.captionsScanned) {
-                            fetchCaptions(v);
-                        }
+                        if (doDeep && !v.deepScanned) deepScanVideo(v, session.hl, session.gl);
+                        if (doSubs && !v.subsScanned && !v.channelId.isEmpty()) fetchChannelSubs(v, session.hl, session.gl);
+                        if (doCaps && !v.captionsScanned) fetchCaptions(v);
                     } catch (Throwable ignored) {}
                     int n = done.incrementAndGet();
-                    if (n % 3 == 0 || n == total) {
-                        listener.onProgress("Deep-scanning " + n + "/" + total + " videos…", out.matched, out.allRaw.size());
+                    if (listener != null && (n % 5 == 0 || n == total)) {
+                        listener.onProgress("Loading details…", out.matched, session.seen.size());
                     }
                 }));
             }
@@ -204,13 +246,29 @@ public class InnerTubeClient {
             pool.shutdownNow();
         }
 
-        out.matched.clear();
+        out.allRaw.addAll(session.seen.values());
+        for (VideoItem v : batchRaw) {
+            if (evaluator.matches(v)) out.newlyAdded.add(v);
+        }
         for (VideoItem v : out.allRaw) {
             if (evaluator.matches(v)) out.matched.add(v);
         }
         evaluator.sortResults(out.matched);
+        out.hasMore = session.hasMore;
         if (cancelFlag.get()) out.cancelled = true;
         return out;
+    }
+
+    public SearchOutput executeSearch(
+            FilterSpec spec,
+            Set<String> globalBlocked,
+            Set<String> watchedIds,
+            AtomicBoolean cancelFlag,
+            ProgressListener listener
+    ) {
+        SearchSession session = new SearchSession(spec);
+        int pages = Math.max(1, Math.min(10, spec.maxPages));
+        return fetchNextBatch(session, pages, 0, globalBlocked, watchedIds, cancelFlag, listener);
     }
 
     /** Light pre-filter before firing player API calls so Deep Scan stays blazingly fast. */
@@ -577,6 +635,22 @@ public class InnerTubeClient {
                     if (be != null) {
                         v.channelId = be.optString("browseId", "");
                         v.channelHandle = be.optString("canonicalBaseUrl", "").replaceFirst("^/", "");
+                    }
+                }
+            }
+        }
+        // Channel circular avatar
+        JSONObject ctsr = r.optJSONObject("channelThumbnailSupportedRenderers");
+        if (ctsr != null) {
+            JSONObject ctwl = ctsr.optJSONObject("channelThumbnailWithLinkRenderer");
+            if (ctwl != null) {
+                JSONObject ct = ctwl.optJSONObject("thumbnail");
+                if (ct != null) {
+                    JSONArray carr = ct.optJSONArray("thumbnails");
+                    if (carr != null && carr.length() > 0) {
+                        String av = carr.optJSONObject(0).optString("url", "");
+                        if (av.startsWith("//")) av = "https:" + av;
+                        v.channelAvatarUrl = av;
                     }
                 }
             }

@@ -19,7 +19,7 @@ Pre-scoped automatically in LSPosed / Xposed:
 ---
 
 ## Installation (2 Minutes)
-1. Download the latest signed APK from [**Releases**](../../releases/latest) (`YT-UltraFilter-v2.2.0.apk`).
+1. Download the latest signed APK from [**Releases**](../../releases/latest) (`YT-UltraFilter-v2.3.0.apk`).
 2. Install the APK normally (you will **not** see a home-screen icon — that's intentional).
 3. Open **LSPosed Manager** → **Modules** → **YT UltraFilter** → toggle **ON**.
 4. Select your target app(s): **YouTube**, **ReVanced YouTube**, and/or **ReVanced Extended** (all three are pre-listed in scope).
@@ -99,7 +99,8 @@ python after:2026-01-01T00:00 before:2026-12-31T23:59 #tutorial -link:amzn.to ca
 ### Extra Power Tools
 - 10 built-in **Lenses** + Save custom Lenses + **Import/Export JSON recipes**
 - Multi-criterion re-sort across all scanned pages (`sort:newest|oldest|views|least|shortest|longest|vel|outlier|score`)
-- Auto-pagination (`pages:1`–`10`) with **in-memory Deep Scan caching** (instant re-filter!)
+- **True infinite scroll** via YouTube InnerTube continuation tokens (automatically loads more batches as you scroll, with smooth ViewHolder recycling and circular channel avatars)
+- Auto-fills extra pages when strict filters return few initial matches, with **in-memory Deep Scan caching** (instant re-filter!)
 - One-tap **Copy `yt-dlp` command**, **Share URLs**, **Copy DSL**, **View Hidden SEO Tags**, **Jump to Chapter**, and optional toggle to show/hide a floating `Ω` pill (off by default).
 
 ---

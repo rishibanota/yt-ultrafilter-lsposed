@@ -9,7 +9,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -27,6 +31,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -52,16 +57,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Full-screen IN-PROCESS Ultra Search Results overlay Dialog.
- * Runs directly inside app.revanced.android.youtube — ZERO app switching,
- * ZERO floating pill, pure Android framework views (no R.* resource deps).
- *
- * Tapping any video closes the overlay and plays seamlessly inside ReVanced YouTube.
+ * Native YouTube-styled IN-PROCESS results feed with TRUE INFINITE SCROLL
+ * (InnerTube continuation pagination + circular channel avatars + ViewHolder recycling).
  */
 public class UltraResultsOverlay {
 
     private static final int BG = Color.parseColor("#0F0F0F");
-    private static final int CHIP = Color.parseColor("#272727");
     private static final int TXT = Color.parseColor("#F1F1F1");
     private static final int MUTED = Color.parseColor("#AAAAAA");
 
@@ -76,17 +77,26 @@ public class UltraResultsOverlay {
 
     private Dialog dialog;
     private FilterSpec currentSpec;
+    private InnerTubeClient.SearchSession session;
     private List<VideoItem> rawResults = new ArrayList<>();
     private List<VideoItem> displayed = new ArrayList<>();
+    private volatile boolean isLoading = false;
+    private volatile boolean isInitialLoad = false;
+    private int autoFillEmptyBatches = 0;
 
     private EditText etSearch;
     private TextView tvFilterBadge;
-    private TextView tvStatus;
-    private ProgressBar progressBar;
+    private ProgressBar topProgress;
     private LinearLayout lensRow;
     private LinearLayout activeChipRow;
-    private TextView btnStop;
+    private HorizontalScrollView activeChipScroll;
+    private ListView listView;
     private ResultAdapter adapter;
+
+    // Infinite scroll footer
+    private LinearLayout footerRoot;
+    private ProgressBar footerSpinner;
+    private TextView footerText;
 
     public static void show(Activity host, FilterSpec spec, boolean autoRun) {
         if (host == null || host.isFinishing()) return;
@@ -98,7 +108,7 @@ public class UltraResultsOverlay {
         this.store = new Store(host);
         this.currentSpec = initial != null ? initial.copy() : new FilterSpec();
         int maxMemKb = (int) (Runtime.getRuntime().maxMemory() / 1024);
-        this.thumbCache = new LruCache<String, Bitmap>(Math.max(3072, Math.min(16384, maxMemKb / 14))) {
+        this.thumbCache = new LruCache<String, Bitmap>(Math.max(3072, Math.min(12288, maxMemKb / 16))) {
             @Override
             protected int sizeOf(String key, Bitmap value) {
                 return value.getByteCount() / 1024;
@@ -121,106 +131,136 @@ public class UltraResultsOverlay {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
 
-        // Sleek native YouTube-style single-row toolbar (NO separate-app header!)
+        // Clean native YouTube-style single-row toolbar
         LinearLayout searchBar = new LinearLayout(host);
         searchBar.setOrientation(LinearLayout.HORIZONTAL);
         searchBar.setGravity(Gravity.CENTER_VERTICAL);
-        searchBar.setPadding(dp(8), dp(10), dp(8), dp(6));
+        searchBar.setPadding(dp(6), dp(8), dp(6), dp(6));
 
-        TextView btnBack = makeChip("←", "#1C1C1C", "#FFFFFF");
-        btnBack.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        btnBack.setBackground(round("#1C1C1C", 18, null));
+        TextView btnBack = makeIconBtn("←", 18);
         btnBack.setOnClickListener(v -> dismissClean());
         searchBar.addView(btnBack);
-        searchBar.addView(space(6));
+
+        // Rounded YouTube-style search pill with inline clear button
+        LinearLayout inputPill = new LinearLayout(host);
+        inputPill.setOrientation(LinearLayout.HORIZONTAL);
+        inputPill.setGravity(Gravity.CENTER_VERTICAL);
+        inputPill.setBackground(round("#222222", 20, null));
+        inputPill.setPadding(dp(12), dp(2), dp(6), dp(2));
 
         etSearch = new EditText(host);
-        etSearch.setHint("Search YouTube (or DSL filters…)");
+        etSearch.setHint("Search YouTube");
         etSearch.setHintTextColor(Color.parseColor("#888888"));
         etSearch.setTextColor(TXT);
-        etSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        etSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         etSearch.setSingleLine(true);
+        etSearch.setBackground(null);
         etSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        etSearch.setBackground(round("#272727", 20, null));
-        etSearch.setPadding(dp(14), dp(8), dp(12), dp(8));
+        etSearch.setPadding(0, dp(7), dp(4), dp(7));
         etSearch.setText(QueryDslParser.toDsl(currentSpec));
         etSearch.setOnEditorActionListener((v, actionId, ev) -> {
             if (actionId == EditorInfo.IME_ACTION_SEARCH
                     || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
-                runSearch();
+                startNewSearch();
                 return true;
             }
             return false;
         });
-        searchBar.addView(etSearch, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        searchBar.addView(space(6));
+        inputPill.addView(etSearch, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView btnClear = new TextView(host);
+        btnClear.setText("×");
+        btnClear.setTextColor(Color.parseColor("#999999"));
+        btnClear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        btnClear.setPadding(dp(8), dp(2), dp(8), dp(2));
+        btnClear.setOnClickListener(v -> {
+            etSearch.setText("");
+            etSearch.requestFocus();
+        });
+        inputPill.addView(btnClear);
+
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pillLp.setMargins(dp(4), 0, dp(6), 0);
+        searchBar.addView(inputPill, pillLp);
 
         tvFilterBadge = makeChip("Filters", "#272727", "#FFFFFF");
         tvFilterBadge.setOnClickListener(v -> openFullFilterDialog());
         searchBar.addView(tvFilterBadge);
-        searchBar.addView(space(4));
 
-        TextView btnGo = makeChip("GO", "#FF2D2D", "#FFFFFF");
-        btnGo.setOnClickListener(v -> runSearch());
-        searchBar.addView(btnGo);
-        searchBar.addView(space(3));
-
-        TextView btnMenu = makeChip("⋮", "#1C1C1C", "#FFFFFF");
-        btnMenu.setBackground(round("#1C1C1C", 18, null));
+        TextView btnMenu = makeIconBtn("⋮", 19);
         btnMenu.setOnClickListener(this::showToolsMenu);
         searchBar.addView(btnMenu);
         root.addView(searchBar);
 
-        // One-tap Lenses carousel
+        // Native YouTube-style filter chip row (Lenses)
         HorizontalScrollView lensScroll = new HorizontalScrollView(host);
         lensScroll.setHorizontalScrollBarEnabled(false);
         lensRow = new LinearLayout(host);
         lensRow.setOrientation(LinearLayout.HORIZONTAL);
-        lensRow.setPadding(dp(10), dp(2), dp(10), dp(4));
+        lensRow.setPadding(dp(10), dp(2), dp(10), dp(6));
         lensScroll.addView(lensRow);
         root.addView(lensScroll);
 
-        // Removable active chips
-        HorizontalScrollView chipScroll = new HorizontalScrollView(host);
-        chipScroll.setHorizontalScrollBarEnabled(false);
+        // Removable active filter chips (hidden automatically when none active!)
+        activeChipScroll = new HorizontalScrollView(host);
+        activeChipScroll.setHorizontalScrollBarEnabled(false);
         activeChipRow = new LinearLayout(host);
         activeChipRow.setOrientation(LinearLayout.HORIZONTAL);
-        activeChipRow.setPadding(dp(10), dp(0), dp(10), dp(4));
-        chipScroll.addView(activeChipRow);
-        root.addView(chipScroll);
+        activeChipRow.setPadding(dp(10), 0, dp(10), dp(6));
+        activeChipScroll.addView(activeChipRow);
+        root.addView(activeChipScroll);
 
-        // Progress + status
-        LinearLayout statusRow = new LinearLayout(host);
-        statusRow.setOrientation(LinearLayout.HORIZONTAL);
-        statusRow.setGravity(Gravity.CENTER_VERTICAL);
-        statusRow.setPadding(dp(12), dp(2), dp(12), dp(4));
+        // Quiet hairline loading indicator (no "scraping/scanning" text bar!)
+        topProgress = new ProgressBar(host, null, android.R.attr.progressBarStyleHorizontal);
+        topProgress.setIndeterminate(true);
+        topProgress.setVisibility(View.GONE);
+        root.addView(topProgress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
 
-        tvStatus = new TextView(host);
-        tvStatus.setText("Ready • runs inside ReVanced YouTube");
-        tvStatus.setTextColor(MUTED);
-        tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        statusRow.addView(tvStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Infinite-scroll ListView with native footer spinner
+        listView = new ListView(host);
+        listView.setDivider(null);
+        listView.setDividerHeight(dp(6));
+        listView.setPadding(0, dp(2), 0, dp(12));
+        listView.setClipToPadding(false);
 
-        btnStop = makeChip("Stop", "#3D1E1E", "#FF9999");
-        btnStop.setVisibility(View.GONE);
-        btnStop.setOnClickListener(v -> cancelFlag.set(true));
-        statusRow.addView(btnStop);
-        root.addView(statusRow);
+        footerRoot = new LinearLayout(host);
+        footerRoot.setOrientation(LinearLayout.HORIZONTAL);
+        footerRoot.setGravity(Gravity.CENTER);
+        footerRoot.setPadding(dp(16), dp(18), dp(16), dp(28));
+        footerSpinner = new ProgressBar(host, null, android.R.attr.progressBarStyleSmall);
+        footerSpinner.setVisibility(View.GONE);
+        footerRoot.addView(footerSpinner);
+        footerRoot.addView(space(10));
+        footerText = new TextView(host);
+        footerText.setTextColor(MUTED);
+        footerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        footerText.setText("");
+        footerRoot.addView(footerText);
+        footerRoot.setOnClickListener(v -> {
+            if (!isLoading && session != null && session.hasMore) {
+                loadMoreBatch(false);
+            }
+        });
+        listView.addFooterView(footerRoot, null, false);
 
-        progressBar = new ProgressBar(host, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setIndeterminate(true);
-        progressBar.setVisibility(View.GONE);
-        root.addView(progressBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
-
-        // Results ListView
-        ListView list = new ListView(host);
-        list.setDivider(null);
-        list.setDividerHeight(dp(8));
-        list.setPadding(0, dp(2), 0, dp(18));
-        list.setClipToPadding(false);
         adapter = new ResultAdapter();
-        list.setAdapter(adapter);
-        root.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        listView.setAdapter(adapter);
+
+        // TRUE INFINITE SCROLL listener
+        listView.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(AbsListView view, int scrollState) {}
+
+            @Override
+            public void onScroll(AbsListView view, int firstVisible, int visibleCount, int totalCount) {
+                if (isLoading || session == null || !session.hasMore || totalCount <= 1) return;
+                if (firstVisible + visibleCount >= totalCount - 4) {
+                    loadMoreBatch(false);
+                }
+            }
+        });
+
+        root.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         dialog.setContentView(root);
         dialog.setOnDismissListener(d -> cleanupExecutors());
@@ -229,7 +269,7 @@ public class UltraResultsOverlay {
         refreshLensBar();
         refreshActiveChips();
         if (autoRun && (!currentSpec.query.trim().isEmpty() || !etSearch.getText().toString().trim().isEmpty())) {
-            runSearch();
+            startNewSearch();
         }
     }
 
@@ -247,12 +287,12 @@ public class UltraResultsOverlay {
             etSearch.setText(QueryDslParser.toDsl(currentSpec));
             refreshLensBar();
             refreshActiveChips();
-            if (triggerSearch) runSearch();
+            if (triggerSearch) startNewSearch();
             else applyFilterToCached();
         });
     }
 
-    private void runSearch() {
+    private void startNewSearch() {
         hideKeyboard();
         String typed = etSearch.getText().toString().trim();
         if (typed.isEmpty()) {
@@ -260,7 +300,6 @@ public class UltraResultsOverlay {
             return;
         }
         if (QueryDslParser.containsUltraOperators(typed) || typed.contains("\"") || typed.contains("#") || typed.contains(" -")) {
-            // Preserve existing UI fields not overridden by DSL
             currentSpec = QueryDslParser.parseInto(typed, currentSpec);
         } else {
             currentSpec.query = typed;
@@ -269,50 +308,102 @@ public class UltraResultsOverlay {
         store.addHistory(typed);
         refreshActiveChips();
 
+        cancelFlag.set(true);
         cancelFlag.set(false);
-        progressBar.setVisibility(View.VISIBLE);
-        btnStop.setVisibility(View.VISIBLE);
-        tvStatus.setText("Searching YouTube InnerTube…");
+        session = new InnerTubeClient.SearchSession(currentSpec);
+        rawResults.clear();
+        displayed.clear();
+        autoFillEmptyBatches = 0;
+        adapter.notifyDataSetChanged();
+        listView.setSelection(0);
 
-        final FilterSpec runSpec = currentSpec.copy();
+        loadMoreBatch(true);
+    }
+
+    private void loadMoreBatch(boolean firstBatch) {
+        if (isLoading || session == null || !session.hasMore) return;
+        isLoading = true;
+        isInitialLoad = firstBatch;
+
+        if (firstBatch) {
+            topProgress.setVisibility(View.VISIBLE);
+            footerSpinner.setVisibility(View.VISIBLE);
+            footerText.setText("Loading videos…");
+        } else {
+            footerSpinner.setVisibility(View.VISIBLE);
+            footerText.setText("Loading more…");
+        }
+
+        final InnerTubeClient.SearchSession activeSession = session;
+        final FilterSpec runSpec = activeSession.spec;
+        final int pagesPerBatch = firstBatch ? Math.max(2, Math.min(3, runSpec.maxPages)) : 2;
+        final int goalMatches = firstBatch ? 12 : 8;
+
         searchExec.execute(() -> {
-            InnerTubeClient.SearchOutput out = client.executeSearch(
-                    runSpec,
+            InnerTubeClient.SearchOutput out = client.fetchNextBatch(
+                    activeSession,
+                    pagesPerBatch,
+                    goalMatches,
                     store.getBlockedChannels(),
                     store.getWatchedIds(),
                     cancelFlag,
-                    (status, matchedSoFar, totalScanned) -> mainHandler.post(() -> {
-                        if (dialog == null || !dialog.isShowing()) return;
-                        tvStatus.setText(status);
-                        if (!matchedSoFar.isEmpty()) {
-                            displayed = new ArrayList<>(matchedSoFar);
-                            adapter.notifyDataSetChanged();
-                        }
-                    })
+                    (status, matchedSoFar, totalScanned) -> { /* keep UI quiet & native */ }
             );
+
             mainHandler.post(() -> {
-                if (dialog == null || !dialog.isShowing()) return;
-                progressBar.setVisibility(View.GONE);
-                btnStop.setVisibility(View.GONE);
-                if (!out.error.isEmpty()) {
-                    tvStatus.setText("⚠ " + out.error);
+                if (dialog == null || !dialog.isShowing() || session != activeSession) {
+                    isLoading = false;
                     return;
                 }
+                isLoading = false;
+                topProgress.setVisibility(View.GONE);
+
+                if (!out.error.isEmpty()) {
+                    footerSpinner.setVisibility(View.GONE);
+                    footerText.setText(out.error);
+                    return;
+                }
+
                 rawResults = out.allRaw;
-                displayed = out.matched;
+                if (FilterSpec.SORT_RELEVANCE.equals(runSpec.sortBy)) {
+                    // Pure append keeps scroll position rock-steady during infinite scrolling!
+                    if (firstBatch) {
+                        displayed = new ArrayList<>(out.matched);
+                    } else {
+                        for (VideoItem nv : out.newlyAdded) {
+                            displayed.add(nv);
+                        }
+                    }
+                } else {
+                    int idx = listView.getFirstVisiblePosition();
+                    View firstChild = listView.getChildAt(0);
+                    int top = firstChild != null ? firstChild.getTop() : 0;
+                    displayed = new ArrayList<>(out.matched);
+                    adapter.notifyDataSetChanged();
+                    if (!firstBatch) listView.setSelectionFromTop(idx, top);
+                }
                 adapter.notifyDataSetChanged();
-                String extra = runSpec.needsDeepScan() ? " • Deep-scanned" : "";
-                String state = out.cancelled ? " (stopped)" : "";
-                tvStatus.setText(displayed.size() + " matches / " + rawResults.size() + " scanned" + extra + state);
+
+                if (!out.hasMore) {
+                    footerSpinner.setVisibility(View.GONE);
+                    footerText.setText(displayed.isEmpty() ? "No matching videos found" : "End of results");
+                } else if (displayed.size() < 6 && autoFillEmptyBatches < 3 && !out.cancelled) {
+                    // Automatically fetch more pages if strict filters left screen nearly empty!
+                    autoFillEmptyBatches++;
+                    loadMoreBatch(false);
+                } else if (out.newlyAdded.isEmpty() && !out.cancelled) {
+                    footerSpinner.setVisibility(View.GONE);
+                    footerText.setText("Tap to load more");
+                } else {
+                    footerSpinner.setVisibility(View.GONE);
+                    footerText.setText("Scroll for more");
+                }
             });
         });
     }
 
     private void applyFilterToCached() {
-        if (rawResults.isEmpty()) {
-            tvStatus.setText("No cached results yet — tap GO");
-            return;
-        }
+        if (rawResults.isEmpty()) return;
         ResultEvaluator ev = new ResultEvaluator(currentSpec, store.getBlockedChannels(), store.getWatchedIds());
         List<VideoItem> out = new ArrayList<>();
         for (VideoItem v : rawResults) {
@@ -321,7 +412,9 @@ public class UltraResultsOverlay {
         ev.sortResults(out);
         displayed = out;
         adapter.notifyDataSetChanged();
-        tvStatus.setText("Instant re-filter: " + displayed.size() + " / " + rawResults.size() + " matches");
+        if (session != null && session.hasMore) {
+            footerText.setText(displayed.size() < 6 ? "Tap to load more" : "Scroll for more");
+        }
     }
 
     private List<FilterSpec> getAllPresets() {
@@ -333,7 +426,8 @@ public class UltraResultsOverlay {
 
     private void refreshLensBar() {
         lensRow.removeAllViews();
-        TextView allLens = makeChip("All", FilterSpec.TYPE_ALL.equals(currentSpec.contentType) && currentSpec.countActiveFilters() == 0 ? "#FF3B30" : "#222222", "#FFFFFF");
+        boolean isAll = FilterSpec.TYPE_ALL.equals(currentSpec.contentType) && currentSpec.countActiveFilters() == 0;
+        TextView allLens = makeChip("All", isAll ? "#F1F1F1" : "#272727", isAll ? "#0F0F0F" : "#F1F1F1");
         allLens.setOnClickListener(v -> {
             FilterSpec fresh = new FilterSpec();
             fresh.query = currentSpec.query;
@@ -344,14 +438,13 @@ public class UltraResultsOverlay {
             if (!rawResults.isEmpty()) applyFilterToCached();
         });
         lensRow.addView(allLens);
-        lensRow.addView(space(5));
+        lensRow.addView(space(6));
 
         for (FilterSpec p : getAllPresets()) {
             boolean active = !p.presetName.isEmpty() && p.presetName.equalsIgnoreCase(currentSpec.presetName);
-            TextView chip = makeChip(p.presetName, active ? "#FF3B30" : "#222222", active ? "#FFFFFF" : "#DDDDDD");
+            TextView chip = makeChip(p.presetName, active ? "#F1F1F1" : "#272727", active ? "#0F0F0F" : "#F1F1F1");
             chip.setOnClickListener(v -> {
-                String q = currentSpec.query;
-                if (q.isEmpty()) q = etSearch.getText().toString().trim();
+                String q = currentSpec.query.isEmpty() ? etSearch.getText().toString().trim() : currentSpec.query;
                 FilterSpec next = p.copy();
                 next.query = q;
                 currentSpec = next;
@@ -362,22 +455,23 @@ public class UltraResultsOverlay {
                 if (!rawResults.isEmpty() && !next.needsDeepScan() && !next.needsSubs()) {
                     applyFilterToCached();
                 } else if (!next.query.isEmpty()) {
-                    runSearch();
+                    startNewSearch();
                 }
             });
             lensRow.addView(chip);
-            lensRow.addView(space(5));
+            lensRow.addView(space(6));
         }
     }
 
     private void refreshActiveChips() {
         int count = currentSpec.countActiveFilters();
         tvFilterBadge.setText(count > 0 ? "Filters (" + count + ")" : "Filters");
-        tvFilterBadge.setBackground(round(count > 0 ? "#1D4E89" : "#262626", 16, count > 0 ? "#3EA6FF" : "#444444"));
+        tvFilterBadge.setBackground(round(count > 0 ? "#1F3B5C" : "#272727", 16, count > 0 ? "#3EA6FF" : null));
+        tvFilterBadge.setTextColor(count > 0 ? Color.parseColor("#8CD0FF") : TXT);
 
         activeChipRow.removeAllViews();
         if (!FilterSpec.TYPE_ALL.equals(currentSpec.contentType))
-            addRemovableChip("Mode: " + currentSpec.contentType.toUpperCase(), () -> currentSpec.contentType = FilterSpec.TYPE_ALL);
+            addRemovableChip(currentSpec.contentType.toUpperCase(Locale.ROOT), () -> currentSpec.contentType = FilterSpec.TYPE_ALL);
         if (!currentSpec.titleMust.isEmpty())
             addRemovableChip("Title: " + currentSpec.titleMust, () -> currentSpec.titleMust = "");
         if (!currentSpec.descMust.isEmpty())
@@ -401,7 +495,7 @@ public class UltraResultsOverlay {
         if (currentSpec.beforeEpochMs > 0)
             addRemovableChip("Before " + QueryDslParser.formatIsoShort(currentSpec.beforeEpochMs), () -> currentSpec.beforeEpochMs = -1);
         if (currentSpec.minDurationSec >= 0 || currentSpec.maxDurationSec >= 0)
-            addRemovableChip("Dur " + (currentSpec.minDurationSec >= 0 ? VideoItem.formatDuration(currentSpec.minDurationSec) : "0")
+            addRemovableChip((currentSpec.minDurationSec >= 0 ? VideoItem.formatDuration(currentSpec.minDurationSec) : "0")
                             + "–" + (currentSpec.maxDurationSec >= 0 ? VideoItem.formatDuration(currentSpec.maxDurationSec) : "∞"),
                     () -> { currentSpec.minDurationSec = -1; currentSpec.maxDurationSec = -1; });
         if (currentSpec.minViews >= 0 || currentSpec.maxViews >= 0)
@@ -412,6 +506,8 @@ public class UltraResultsOverlay {
         if (currentSpec.featCreativeCommons) addRemovableChip("CC-BY", () -> currentSpec.featCreativeCommons = false);
         if (!FilterSpec.SORT_RELEVANCE.equals(currentSpec.sortBy))
             addRemovableChip("Sort: " + currentSpec.sortBy, () -> currentSpec.sortBy = FilterSpec.SORT_RELEVANCE);
+
+        activeChipScroll.setVisibility(activeChipRow.getChildCount() > 0 ? View.VISIBLE : View.GONE);
     }
 
     private void addRemovableChip(String label, Runnable onRemove) {
@@ -431,28 +527,40 @@ public class UltraResultsOverlay {
 
     private void showToolsMenu(View anchor) {
         PopupMenu m = new PopupMenu(host, anchor);
-        m.getMenu().add(0, 1, 1, "Search History");
-        m.getMenu().add(0, 2, 2, "Copy yt-dlp Batch Command");
-        m.getMenu().add(0, 3, 3, "Share Matched URLs");
-        m.getMenu().add(0, 4, 4, "Copy DSL Query");
-        m.getMenu().add(0, 5, 5, "Clear Deep-Scan Cache");
-        m.getMenu().add(0, 6, 6, "Clear Blocked Channels (" + store.getBlockedChannels().size() + ")");
-        m.getMenu().add(0, 7, 7, "Clear Watched History (" + store.getWatchedIds().size() + ")");
-        m.getMenu().add(0, 8, 8, store.isPillEnabled() ? "Hide Floating Ω Pill" : "Show Floating Ω Pill");
+        if (isLoading) m.getMenu().add(0, 9, 0, "Stop Loading");
+        m.getMenu().add(0, 10, 1, "Stats (" + displayed.size() + " shown / " + rawResults.size() + " fetched)");
+        m.getMenu().add(0, 1, 2, "Search History");
+        m.getMenu().add(0, 2, 3, "Copy yt-dlp Batch Command");
+        m.getMenu().add(0, 3, 4, "Share Matched URLs");
+        m.getMenu().add(0, 4, 5, "Copy DSL Query");
+        m.getMenu().add(0, 5, 6, "Clear Cache");
+        m.getMenu().add(0, 6, 7, "Clear Blocked Channels (" + store.getBlockedChannels().size() + ")");
+        m.getMenu().add(0, 7, 8, "Clear Watched History (" + store.getWatchedIds().size() + ")");
+        m.getMenu().add(0, 8, 9, store.isPillEnabled() ? "Hide Floating Ω Pill" : "Show Floating Ω Pill");
         m.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
+                case 9: cancelFlag.set(true); break;
+                case 10:
+                    String info = displayed.size() + " videos shown\n"
+                            + rawResults.size() + " candidates fetched\n"
+                            + (session != null ? "Pages loaded: " + session.pagesFetched + "\nMore available: " + session.hasMore : "");
+                    new AlertDialog.Builder(host, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                            .setTitle("Filter Stats")
+                            .setMessage(info)
+                            .setPositiveButton("OK", null)
+                            .show();
+                    break;
                 case 1: showHistoryDialog(); break;
                 case 2: copyYtDlp(); break;
                 case 3: shareUrls(); break;
                 case 4: copyText("DSL", QueryDslParser.toDsl(currentSpec)); break;
                 case 5: InnerTubeClient.clearCaches(); Toast.makeText(host, "Cache cleared", Toast.LENGTH_SHORT).show(); break;
                 case 6: store.clearBlockedChannels(); if (!rawResults.isEmpty()) applyFilterToCached(); break;
-                case 7: store.clearWatched(); Toast.makeText(host, "Watched history cleared", Toast.LENGTH_SHORT).show(); break;
+                case 7: store.clearWatched(); Toast.makeText(host, "Watched cleared", Toast.LENGTH_SHORT).show(); break;
                 case 8: {
                     boolean next = !store.isPillEnabled();
                     store.setHookPrefs(next, store.isInterceptDsl(), store.isInterceptAll());
                     MainHook.syncPillVisibility(host, next);
-                    Toast.makeText(host, next ? "Floating Ω pill enabled" : "Floating Ω pill hidden", Toast.LENGTH_SHORT).show();
                     break;
                 }
             }
@@ -468,10 +576,10 @@ public class UltraResultsOverlay {
             return;
         }
         new AlertDialog.Builder(host, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Recent Ultra Searches")
+                .setTitle("Recent Searches")
                 .setItems(h.toArray(new String[0]), (d, which) -> {
                     etSearch.setText(h.get(which));
-                    runSearch();
+                    startNewSearch();
                 })
                 .show();
     }
@@ -534,7 +642,19 @@ public class UltraResultsOverlay {
         if (imm != null && etSearch != null) imm.hideSoftInputFromWindow(etSearch.getWindowToken(), 0);
     }
 
-    // ---- Result Adapter ----
+    // ---- ViewHolder-recycled Result Adapter (smooth 60fps infinite scroll!) ----
+
+    private static class VH {
+        ImageView thumb;
+        ImageView avatar;
+        TextView dur;
+        TextView title;
+        TextView stats;
+        TextView more;
+        HorizontalScrollView badgeScroll;
+        LinearLayout badges;
+        TextView snippet;
+    }
 
     private class ResultAdapter extends BaseAdapter {
         @Override public int getCount() { return displayed.size(); }
@@ -543,129 +663,162 @@ public class UltraResultsOverlay {
 
         @Override
         public View getView(int pos, View convertView, ViewGroup parent) {
-            VideoItem v = displayed.get(pos);
+            final VideoItem v = displayed.get(pos);
+            VH h;
+            if (convertView == null) {
+                h = new VH();
+                LinearLayout card = new LinearLayout(host);
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setBackgroundColor(BG);
+                card.setPadding(0, 0, 0, dp(10));
 
-            LinearLayout card = new LinearLayout(host);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackgroundColor(BG);
-            card.setPadding(0, 0, 0, dp(10));
+                int screenW = host.getResources().getDisplayMetrics().widthPixels;
+                int thumbH = Math.min((int) (screenW * 9f / 16f), dp(224));
+                FrameLayout thBox = new FrameLayout(host);
+                thBox.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, thumbH));
+                thBox.setBackgroundColor(Color.parseColor("#1D1D1D"));
 
-            // Native YouTube-style FULL-WIDTH 16:9 thumbnail
-            int screenW = host.getResources().getDisplayMetrics().widthPixels;
-            int thumbH = Math.min((int) (screenW * 9f / 16f), dp(220));
-            FrameLayout thBox = new FrameLayout(host);
-            thBox.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, thumbH));
-            thBox.setBackgroundColor(Color.parseColor("#1E1E1E"));
+                h.thumb = new ImageView(host);
+                h.thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                thBox.addView(h.thumb, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            ImageView iv = new ImageView(host);
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            thBox.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            loadThumb(v.thumbnailUrl, iv);
+                h.dur = new TextView(host);
+                h.dur.setTextColor(Color.WHITE);
+                h.dur.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                h.dur.setTypeface(Typeface.DEFAULT_BOLD);
+                h.dur.setPadding(dp(6), dp(2), dp(6), dp(2));
+                FrameLayout.LayoutParams dblp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM | Gravity.END);
+                dblp.setMargins(0, 0, dp(8), dp(8));
+                thBox.addView(h.dur, dblp);
+                card.addView(thBox);
+
+                // YouTube-style metadata row: [Avatar] [Title + Stats] [⋮]
+                LinearLayout infoRow = new LinearLayout(host);
+                infoRow.setOrientation(LinearLayout.HORIZONTAL);
+                infoRow.setGravity(Gravity.TOP);
+                infoRow.setPadding(dp(12), dp(10), dp(4), dp(2));
+
+                h.avatar = new ImageView(host);
+                int avSz = dp(36);
+                LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(avSz, avSz);
+                avLp.setMargins(0, dp(2), dp(11), 0);
+                h.avatar.setBackground(round("#2A2A2A", 18, null));
+                h.avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                infoRow.addView(h.avatar, avLp);
+
+                LinearLayout meta = new LinearLayout(host);
+                meta.setOrientation(LinearLayout.VERTICAL);
+                meta.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                h.title = new TextView(host);
+                h.title.setTextColor(TXT);
+                h.title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+                h.title.setMaxLines(2);
+                h.title.setEllipsize(TextUtils.TruncateAt.END);
+                meta.addView(h.title);
+
+                h.stats = new TextView(host);
+                h.stats.setTextColor(MUTED);
+                h.stats.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                h.stats.setMaxLines(2);
+                h.stats.setPadding(0, dp(2), 0, 0);
+                meta.addView(h.stats);
+                infoRow.addView(meta);
+
+                h.more = new TextView(host);
+                h.more.setText("⋮");
+                h.more.setTextColor(MUTED);
+                h.more.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+                h.more.setPadding(dp(10), 0, dp(8), dp(10));
+                infoRow.addView(h.more);
+                card.addView(infoRow);
+
+                h.badgeScroll = new HorizontalScrollView(host);
+                h.badgeScroll.setHorizontalScrollBarEnabled(false);
+                h.badges = new LinearLayout(host);
+                h.badges.setOrientation(LinearLayout.HORIZONTAL);
+                h.badges.setPadding(dp(59), dp(3), dp(12), 0);
+                h.badgeScroll.addView(h.badges);
+                card.addView(h.badgeScroll);
+
+                h.snippet = new TextView(host);
+                h.snippet.setTextColor(Color.parseColor("#C8E6FF"));
+                h.snippet.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                h.snippet.setMaxLines(2);
+                h.snippet.setEllipsize(TextUtils.TruncateAt.END);
+                h.snippet.setBackground(round("#122333", 6, "#234260"));
+                h.snippet.setPadding(dp(8), dp(5), dp(8), dp(5));
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                slp.setMargins(dp(59), dp(5), dp(12), 0);
+                card.addView(h.snippet, slp);
+
+                convertView = card;
+                convertView.setTag(h);
+            } else {
+                h = (VH) convertView.getTag();
+            }
+
+            loadImage(v.thumbnailUrl, h.thumb, false);
+            if (v.channelAvatarUrl != null && !v.channelAvatarUrl.isEmpty()) {
+                h.avatar.setVisibility(View.VISIBLE);
+                loadImage(v.channelAvatarUrl, h.avatar, true);
+            } else {
+                h.avatar.setImageDrawable(null);
+                h.avatar.setVisibility(View.VISIBLE);
+            }
 
             String badgeTxt = v.isLive ? "LIVE" : v.isUpcoming ? "UPCOMING"
                     : ("short".equals(v.kind) || v.isShortsHeuristic) ? "SHORT " + v.durationText
                     : v.durationText;
             if (!badgeTxt.trim().isEmpty()) {
-                TextView db = new TextView(host);
-                db.setText(badgeTxt.trim());
-                db.setTextColor(Color.WHITE);
-                db.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-                db.setTypeface(Typeface.DEFAULT_BOLD);
-                db.setBackground(round(v.isLive ? "#E0FF2D2D" : "#CC000000", 5, null));
-                db.setPadding(dp(6), dp(2), dp(6), dp(2));
-                FrameLayout.LayoutParams dblp = new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.BOTTOM | Gravity.END);
-                dblp.setMargins(0, 0, dp(8), dp(8));
-                thBox.addView(db, dblp);
+                h.dur.setVisibility(View.VISIBLE);
+                h.dur.setText(badgeTxt.trim());
+                h.dur.setBackground(round(v.isLive ? "#E0FF2D2D" : "#CC000000", 5, null));
+            } else {
+                h.dur.setVisibility(View.GONE);
             }
-            card.addView(thBox);
 
-            // Title + metadata row below thumbnail (just like native YouTube feed!)
-            LinearLayout infoRow = new LinearLayout(host);
-            infoRow.setOrientation(LinearLayout.HORIZONTAL);
-            infoRow.setPadding(dp(12), dp(10), dp(6), dp(2));
-
-            LinearLayout meta = new LinearLayout(host);
-            meta.setOrientation(LinearLayout.VERTICAL);
-            meta.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            TextView tvTitle = new TextView(host);
-            tvTitle.setText(v.title);
-            tvTitle.setTextColor(TXT);
-            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            tvTitle.setMaxLines(2);
-            tvTitle.setEllipsize(TextUtils.TruncateAt.END);
-            meta.addView(tvTitle);
-
+            h.title.setText(v.title);
             StringBuilder stats = new StringBuilder();
             if (!v.channelName.isEmpty()) stats.append(v.channelName);
             if (v.verified) stats.append(" ✓");
-            if (v.subscriberCount > 0) stats.append(" (").append(VideoItem.formatCount(v.subscriberCount)).append(")");
             if (v.viewCount >= 0) {
                 if (stats.length() > 0) stats.append(" • ");
                 stats.append(VideoItem.formatCount(v.viewCount)).append(" views");
             }
             if (v.exactTimestamp && v.publishEpochMs > 0) {
                 if (stats.length() > 0) stats.append(" • ");
-                stats.append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(v.publishEpochMs)));
+                stats.append(new SimpleDateFormat("MMM d, yyyy HH:mm", Locale.US).format(new Date(v.publishEpochMs)));
             } else if (!v.publishedText.isEmpty()) {
                 if (stats.length() > 0) stats.append(" • ");
                 stats.append(v.publishedText);
             }
-            if (v.viewsPerHour >= 10) stats.append(" • ").append(VideoItem.formatCount((long) v.viewsPerHour)).append("/h");
-            TextView tvStats = new TextView(host);
-            tvStats.setText(stats.toString());
-            tvStats.setTextColor(MUTED);
-            tvStats.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            tvStats.setMaxLines(2);
-            tvStats.setPadding(0, dp(3), 0, 0);
-            meta.addView(tvStats);
-            infoRow.addView(meta);
+            h.stats.setText(stats.toString());
 
-            TextView more = new TextView(host);
-            more.setText("⋮");
-            more.setTextColor(MUTED);
-            more.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
-            more.setPadding(dp(10), dp(2), dp(8), dp(10));
-            more.setOnClickListener(btn -> showItemMenu(btn, v));
-            infoRow.addView(more);
-            card.addView(infoRow);
+            h.more.setOnClickListener(btn -> showItemMenu(btn, v));
 
-            LinearLayout badges = new LinearLayout(host);
-            badges.setOrientation(LinearLayout.HORIZONTAL);
-            badges.setPadding(dp(12), dp(4), dp(12), 0);
-            if (v.has4K) addTinyBadge(badges, "4K", "#3D2B00", "#FFD60A");
-            if (v.isCreativeCommons) addTinyBadge(badges, "CC-BY", "#173620", "#4ADE80");
-            if (v.hasCC) addTinyBadge(badges, "CC", "#252525", "#DDDDDD");
-            if (v.outlierScore >= 1.5) addTinyBadge(badges, String.format(Locale.US, "OUTLIER %.1fx", v.outlierScore), "#3D1528", "#FF6B9E");
-            for (int i = 0; i < Math.min(4, v.matchReasons.size()); i++) {
-                addTinyBadge(badges, v.matchReasons.get(i), "#18334E", "#7CCBFF");
+            h.badges.removeAllViews();
+            if (v.has4K) addTinyBadge(h.badges, "4K", "#2A2A2A", "#E5E5E5");
+            if (v.isCreativeCommons) addTinyBadge(h.badges, "CC-BY", "#1C2E21", "#6EE7A0");
+            if (v.hasCC) addTinyBadge(h.badges, "CC", "#2A2A2A", "#DDDDDD");
+            if (v.outlierScore >= 1.5) addTinyBadge(h.badges, String.format(Locale.US, "%.1f× outlier", v.outlierScore), "#361926", "#FF7AA8");
+            for (int i = 0; i < Math.min(3, v.matchReasons.size()); i++) {
+                addTinyBadge(h.badges, v.matchReasons.get(i), "#182D42", "#7CCBFF");
             }
-            if (badges.getChildCount() > 0) {
-                HorizontalScrollView hs = new HorizontalScrollView(host);
-                hs.setHorizontalScrollBarEnabled(false);
-                hs.addView(badges);
-                card.addView(hs);
-            }
+            h.badgeScroll.setVisibility(h.badges.getChildCount() > 0 ? View.VISIBLE : View.GONE);
 
             if (!v.highlightSnippet.isEmpty()) {
-                TextView snip = new TextView(host);
-                snip.setText(v.highlightSnippet);
-                snip.setTextColor(Color.parseColor("#C8E6FF"));
-                snip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-                snip.setMaxLines(2);
-                snip.setEllipsize(TextUtils.TruncateAt.END);
-                snip.setBackground(round("#122333", 6, "#234260"));
-                snip.setPadding(dp(8), dp(5), dp(8), dp(5));
-                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                slp.setMargins(dp(12), dp(6), dp(12), 0);
-                card.addView(snip, slp);
+                h.snippet.setVisibility(View.VISIBLE);
+                h.snippet.setText(v.highlightSnippet);
+            } else {
+                h.snippet.setVisibility(View.GONE);
             }
 
-            card.setOnClickListener(x -> playInRevanced(v.getWatchUrl(), v.id));
-            return card;
+            convertView.setOnClickListener(x -> playInRevanced(v.getWatchUrl(), v.id));
+            return convertView;
         }
     }
 
@@ -673,13 +826,13 @@ public class UltraResultsOverlay {
         PopupMenu m = new PopupMenu(host, anchor);
         m.getMenu().add(0, 1, 1, v.jumpToSec > 0
                 ? "Play at " + VideoItem.formatDuration(v.jumpToSec)
-                : "Play in ReVanced YouTube");
-        if (!v.channelId.isEmpty()) m.getMenu().add(0, 2, 2, "Open Channel");
-        m.getMenu().add(0, 3, 3, "Block Channel: " + v.channelName);
-        m.getMenu().add(0, 4, 4, "Copy URL");
+                : "Play video");
+        if (!v.channelId.isEmpty()) m.getMenu().add(0, 2, 2, "Go to channel");
+        m.getMenu().add(0, 3, 3, "Don't recommend: " + v.channelName);
+        m.getMenu().add(0, 4, 4, "Copy link");
         m.getMenu().add(0, 5, 5, "Copy yt-dlp");
-        if (!v.seoTags.isEmpty()) m.getMenu().add(0, 6, 6, "View Hidden SEO Tags (" + v.seoTags.size() + ")");
-        if (!v.chapters.isEmpty()) m.getMenu().add(0, 7, 7, "Jump to Chapter (" + v.chapters.size() + ")");
+        if (!v.seoTags.isEmpty()) m.getMenu().add(0, 6, 6, "Video SEO tags (" + v.seoTags.size() + ")");
+        if (!v.chapters.isEmpty()) m.getMenu().add(0, 7, 7, "Chapters (" + v.chapters.size() + ")");
         m.setOnMenuItemClickListener(mi -> {
             switch (mi.getItemId()) {
                 case 1: playInRevanced(v.getWatchUrl(), v.id); break;
@@ -716,11 +869,12 @@ public class UltraResultsOverlay {
         m.show();
     }
 
-    private void loadThumb(String url, ImageView iv) {
-        iv.setTag(url);
+    private void loadImage(String url, ImageView iv, boolean circular) {
+        String key = (circular ? "c:" : "t:") + url;
+        iv.setTag(key);
         iv.setImageDrawable(null);
         if (url == null || url.isEmpty()) return;
-        Bitmap cached = thumbCache.get(url);
+        Bitmap cached = thumbCache.get(key);
         if (cached != null) { iv.setImageBitmap(cached); return; }
         thumbExec.execute(() -> {
             try {
@@ -730,14 +884,26 @@ public class UltraResultsOverlay {
                 try (InputStream is = c.getInputStream()) {
                     Bitmap bm = BitmapFactory.decodeStream(is);
                     if (bm != null) {
-                        thumbCache.put(url, bm);
+                        Bitmap out = circular ? toCircle(bm) : bm;
+                        thumbCache.put(key, out);
                         mainHandler.post(() -> {
-                            if (url.equals(iv.getTag())) iv.setImageBitmap(bm);
+                            if (key.equals(iv.getTag())) iv.setImageBitmap(out);
                         });
                     }
                 }
             } catch (Exception ignored) {}
         });
+    }
+
+    private static Bitmap toCircle(Bitmap src) {
+        int size = Math.min(src.getWidth(), src.getHeight());
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setShader(new BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+        float r = size / 2f;
+        canvas.drawCircle(r, r, r, paint);
+        return out;
     }
 
     private void addTinyBadge(LinearLayout row, String txt, String bg, String fg) {
@@ -746,20 +912,30 @@ public class UltraResultsOverlay {
         b.setTextColor(Color.parseColor(fg));
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setBackground(round(bg, 6, null));
+        b.setBackground(round(bg, 4, null));
         b.setPadding(dp(6), dp(2), dp(6), dp(2));
         row.addView(b);
-        row.addView(space(4));
+        row.addView(space(5));
+    }
+
+    private TextView makeIconBtn(String text, int sp) {
+        TextView tv = new TextView(host);
+        tv.setText(text);
+        tv.setTextColor(TXT);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(8), dp(6), dp(8), dp(6));
+        return tv;
     }
 
     private TextView makeChip(String text, String bgHex, String fgHex) {
         TextView tv = new TextView(host);
         tv.setText(text);
         tv.setTextColor(Color.parseColor(fgHex));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setBackground(round(bgHex, 16, "#404040"));
-        tv.setPadding(dp(11), dp(6), dp(11), dp(6));
+        tv.setBackground(round(bgHex, 8, null));
+        tv.setPadding(dp(12), dp(6), dp(12), dp(6));
         return tv;
     }
 
