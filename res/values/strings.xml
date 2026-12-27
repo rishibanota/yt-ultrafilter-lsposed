@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YT UltraFilter</string>
+    <string name="xposed_desc">Headless ultra-advanced search filter engine for YouTube, ReVanced YouTube &amp; ReVanced Extended. Embeds 28 filters (exact date/time, full description, hashtags, SEO tags, chapters, transcripts, outlier score, Videos/Shorts strict mode, regex &amp; DSL) inside YouTube\&apos;s native Search filters popup.</string>
+</resources>
