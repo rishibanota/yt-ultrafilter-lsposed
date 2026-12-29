@@ -429,6 +429,12 @@ public class ResultEvaluator {
         if (f.beforeEpochMs > 0 && v.publishEpochMs > f.beforeEpochMs) return false;
         if (f.lastMinutes > 0) {
             long minEpoch = nowMs - f.lastMinutes * 60_000L;
+            // Smart boundary grace for YouTube's rounded relative date strings (e.g. "1 month ago", "4 weeks ago", "7 days ago")
+            if (!v.exactTimestamp) {
+                if (f.lastMinutes >= 28 * 1440) minEpoch -= 3L * 86_400_000L;
+                else if (f.lastMinutes >= 7 * 1440) minEpoch -= 18L * 3_600_000L;
+                else if (f.lastMinutes >= 1440) minEpoch -= 2L * 3_600_000L;
+            }
             if (v.publishEpochMs < minEpoch) return false;
         }
         if (f.minAgeMinutes > 0) {
@@ -583,6 +589,10 @@ public class ResultEvaluator {
 
     public static long parseRelativePublished(String text, long nowMs) {
         if (text == null || text.isEmpty()) return -1;
+        String low = text.toLowerCase(Locale.ROOT);
+        if (low.contains("just now") || low.contains("moments ago")) return nowMs - 60_000L;
+        if (low.contains("today")) return nowMs - 6L * 3_600_000L;
+        if (low.contains("yesterday")) return nowMs - 24L * 3_600_000L;
         Matcher m = RELATIVE_AGE.matcher(text);
         if (m.find()) {
             long n = Long.parseLong(m.group(1));

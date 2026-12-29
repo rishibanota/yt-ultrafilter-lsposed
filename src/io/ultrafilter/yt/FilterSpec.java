@@ -139,6 +139,7 @@ public class FilterSpec {
     public boolean scanCaptions = false;// Force caption transcript scan
     public boolean scanSubs = false;    // Force channel subscriber lookup
     public boolean useServerHints = true; // Inject closest sp + quotes/-words server-side
+    public boolean useWebCookies = false; // Opt-in: attach WebView YouTube session cookies for deeper results
 
     public FilterSpec copy() {
         return fromJson(toJson());
@@ -300,21 +301,7 @@ public class FilterSpec {
         if (SORT_NEWEST.equals(sortBy)) sortCode = 2;
         else if (SORT_VIEWS_DESC.equals(sortBy)) sortCode = 3;
 
-        int uploadCode = 0;
-        long now = System.currentTimeMillis();
-        long effAfter = afterEpochMs;
-        if (lastMinutes > 0) {
-            long calc = now - lastMinutes * 60_000L;
-            if (effAfter < 0 || calc > effAfter) effAfter = calc;
-        }
-        if (effAfter > 0) {
-            long ageMin = Math.max(0, (now - effAfter) / 60_000L);
-            if (ageMin <= 65) uploadCode = 1;            // Last hour
-            else if (ageMin <= 24 * 60 + 60) uploadCode = 2; // Today
-            else if (ageMin <= 7 * 24 * 60 + 120) uploadCode = 3; // This week
-            else if (ageMin <= 31 * 24 * 60 + 1440) uploadCode = 4; // This month
-            else if (ageMin <= 366 * 24 * 60 + 1440) uploadCode = 5; // This year
-        }
+        int uploadCode = getSuggestedUploadCode();
 
         int typeCode = 0;
         if (TYPE_VIDEO.equals(contentType) || TYPE_NO_LIVE.equals(contentType)) typeCode = 1;
@@ -323,6 +310,28 @@ public class FilterSpec {
         else if (TYPE_LIVE.equals(contentType)) typeCode = 1;
         // For TYPE_SHORT, keep typeCode=0 so Shorts aren't stripped server-side!
 
+        return buildSpParamWithOverrides(sortCode, uploadCode, typeCode);
+    }
+
+    public int getSuggestedUploadCode() {
+        long now = System.currentTimeMillis();
+        long effAfter = afterEpochMs;
+        if (lastMinutes > 0) {
+            long calc = now - lastMinutes * 60_000L;
+            if (effAfter < 0 || calc > effAfter) effAfter = calc;
+        }
+        if (effAfter > 0) {
+            long ageMin = Math.max(0, (now - effAfter) / 60_000L);
+            if (ageMin <= 65) return 1;                 // Last hour
+            else if (ageMin <= 24 * 60 + 60) return 2;  // Today
+            else if (ageMin <= 7 * 24 * 60 + 120) return 3;   // This week
+            else if (ageMin <= 32 * 24 * 60 + 1440) return 4; // This month
+            else if (ageMin <= 366 * 24 * 60 + 1440) return 5;// This year
+        }
+        return 0;
+    }
+
+    public String buildSpParamWithOverrides(int sortCode, int uploadCode, int typeCode) {
         int durCode = 0;
         if (maxDurationSec >= 0 && maxDurationSec <= 240 && minDurationSec < 0) durCode = 1;
         else if (minDurationSec >= 1200) durCode = 2;
@@ -467,6 +476,7 @@ public class FilterSpec {
             j.put("scanCaptions", scanCaptions);
             j.put("scanSubs", scanSubs);
             j.put("useServerHints", useServerHints);
+            j.put("useWebCookies", useWebCookies);
         } catch (Exception ignored) {}
         return j;
     }
@@ -540,6 +550,7 @@ public class FilterSpec {
         f.scanCaptions = j.optBoolean("scanCaptions", false);
         f.scanSubs = j.optBoolean("scanSubs", false);
         f.useServerHints = j.optBoolean("useServerHints", true);
+        f.useWebCookies = j.optBoolean("useWebCookies", false);
         return f;
     }
 

@@ -19,7 +19,7 @@ Pre-scoped automatically in LSPosed / Xposed:
 ---
 
 ## Installation (2 Minutes)
-1. Download the latest signed APK from [**Releases**](../../releases/latest) (`YT-UltraFilter-v2.4.0.apk`).
+1. Download the latest signed APK from [**Releases**](../../releases/latest) (`YT-UltraFilter-v2.5.0.apk`).
 2. Install the APK normally (you will **not** see a home-screen icon — that's intentional).
 3. Open **LSPosed Manager** → **Modules** → **YT UltraFilter** → toggle **ON**.
 4. Select your target app(s): **YouTube**, **ReVanced YouTube**, and/or **ReVanced Extended** (all three are pre-listed in scope).
@@ -76,7 +76,7 @@ python after:2026-01-01T00:00 before:2026-12-31T23:59 #tutorial -link:amzn.to ca
 
 ### Custom Date, Time & Interval
 - **Exact Date + Clock Time:** `after:2026-01-01T09:00` / `before:2026-12-31T23:59` (DatePicker + TimePicker in UI; uses exact ISO-8601 `publishDate` in Deep Scan)
-- **Quick Relative Interval:** `last:6h`, `last:3d`, `last:30m`, `last:2w`
+- **Quick Relative Interval:** `last:6h`, `past:7d`, `within:30d`, `last:2w`, `last:3mo`, `last:1y` (supports human units directly in the UI *and* one-tap `1h`–`1y` pills inside YouTube's popup!)
 - **Minimum Age:** `minage:3d` (skip brand-new uploads)
 - **Time-of-Day Publish Window:** `tod:09:00-18:00` (supports overnight like `22:00-06:00`)
 - **Day-of-Week:** `days:weekday` / `days:weekend`
@@ -100,6 +100,7 @@ python after:2026-01-01T00:00 before:2026-12-31T23:59 #tutorial -link:amzn.to ca
 - 10 built-in **Lenses** + Save custom Lenses + **Import/Export JSON recipes**
 - Multi-criterion re-sort across all scanned pages (`sort:newest|oldest|views|least|shortest|longest|vel|outlier|score`)
 - **True infinite scroll** via YouTube InnerTube continuation tokens (automatically loads more batches as you scroll, with smooth ViewHolder recycling and circular channel avatars)
+- **Multi-wave deep discovery:** Chains `visitorData` sessions across `Primary`, `Upload Date`, `View Count`, `All Shelves`, broader date buckets, and the `ANDROID` InnerTube client (plus optional opt-in YouTube Web cookies) so hard niche queries keep loading hundreds of unique videos.
 - **Zero-loss state persistence:** Tapping a video preserves your exact filters, loaded infinite-scroll list, and pixel scroll position — a temporary **`↩ Results (N)`** chip (and **`Resume Last Results`** button inside `Search filters`) restores everything instantly with zero re-fetching, and marks opened videos as `Viewed`.
 - Auto-fills extra pages when strict filters return few initial matches, with **in-memory Deep Scan caching** (instant re-filter!)
 - One-tap **Copy `yt-dlp` command**, **Share URLs**, **Copy DSL**, **View Hidden SEO Tags**, **Jump to Chapter**, and optional toggle to show/hide a floating `Ω` pill (off by default).

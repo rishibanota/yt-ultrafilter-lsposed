@@ -156,17 +156,15 @@ public class FilterDialog {
         t1.addView(tvBefore);
         t1.addView(beforeRow);
 
-        EditText etLast = addField(ctx, t1, "Quick Interval: Published in LAST N minutes", "e.g. 60 (1h), 360 (6h), 1440 (24h), 10080 (7d)",
-                draft.lastMinutes > 0 ? String.valueOf(draft.lastMinutes) : "");
-        etLast.setInputType(InputType.TYPE_CLASS_NUMBER);
-        // Quick preset buttons for last interval
+        EditText etLast = addField(ctx, t1, "Quick Interval (supports 30m, 6h, 7d, 30d, 2w, 3mo, 1y)", "e.g. 7d, 30d, 6h, 90m (or raw minutes)",
+                draft.lastMinutes > 0 ? QueryDslParser.formatAgeMinutes(draft.lastMinutes) : "");
+        // Full text input so users can type 7d, 30d, 6h, 2w, 1mo, 1y (not digits-only!)
         LinearLayout qInt = makeBtnRow(ctx);
-        int[] qMins = {60, 360, 1440, 4320, 10080, 43200};
-        String[] qLbls = {"1h", "6h", "24h", "3d", "7d", "30d"};
-        for (int i = 0; i < qMins.length; i++) {
-            final int mm = qMins[i];
-            TextView b = makePillBtn(ctx, qLbls[i], "#262626", "#DDDDDD");
-            b.setOnClickListener(v -> etLast.setText(String.valueOf(mm)));
+        String[] qLbls = {"1h", "6h", "24h", "3d", "7d", "14d", "30d", "90d", "1y"};
+        for (int i = 0; i < qLbls.length; i++) {
+            final String lbl = qLbls[i];
+            TextView b = makePillBtn(ctx, lbl, "#262626", "#DDDDDD");
+            b.setOnClickListener(v -> etLast.setText(lbl));
             qInt.addView(b);
             qInt.addView(space(ctx, 4));
         }
@@ -175,9 +173,8 @@ public class FilterDialog {
         qIntScroll.addView(qInt);
         t1.addView(qIntScroll);
 
-        EditText etMinAge = addField(ctx, t1, "Minimum Age (minutes old — skip brand-new)", "e.g. 4320 = older than 3 days",
-                draft.minAgeMinutes > 0 ? String.valueOf(draft.minAgeMinutes) : "");
-        etMinAge.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditText etMinAge = addField(ctx, t1, "Minimum Age (skip brand-new: e.g. 24h, 3d, 2w)", "blank = off",
+                draft.minAgeMinutes > 0 ? QueryDslParser.formatAgeMinutes(draft.minAgeMinutes) : "");
 
         EditText etTod = addField(ctx, t1, "Time-of-day publish window (local HH:mm-HH:mm)", "e.g. 09:00-18:00 or 22:00-06:00",
                 (draft.todStartMin >= 0 && draft.todEndMin >= 0)
@@ -284,6 +281,7 @@ public class FilterDialog {
         CheckBox cbCapsScan = addCheck(ctx, t4, "Force Caption/Transcript Scan", draft.scanCaptions);
         CheckBox cbSubsScan = addCheck(ctx, t4, "Force Channel Subscriber Scan (for outlier/subs)", draft.scanSubs);
         CheckBox cbHints = addCheck(ctx, t4, "Send closest server-side `sp` Protobuf hints", draft.useServerHints);
+        CheckBox cbCookies = addCheck(ctx, t4, "Use YouTube Web session cookies (deeper hard-query results)", draft.useWebCookies);
 
         // Tab 5: Tools & Presets
         LinearLayout t5 = makeTabPage(ctx);
@@ -377,8 +375,8 @@ public class FilterDialog {
 
             draft.afterEpochMs = afterHolder[0];
             draft.beforeEpochMs = beforeHolder[0];
-            draft.lastMinutes = parseIntSafe(txt(etLast), 0);
-            draft.minAgeMinutes = parseIntSafe(txt(etMinAge), 0);
+            draft.lastMinutes = QueryDslParser.parseAgeMinutes(txt(etLast));
+            draft.minAgeMinutes = QueryDslParser.parseAgeMinutes(txt(etMinAge));
             String tod = txt(etTod);
             if (tod.contains("-")) {
                 String[] tp = tod.split("-");
@@ -430,6 +428,7 @@ public class FilterDialog {
             draft.scanCaptions = cbCapsScan.isChecked();
             draft.scanSubs = cbSubsScan.isChecked();
             draft.useServerHints = cbHints.isChecked();
+            draft.useWebCookies = cbCookies.isChecked();
             draft.presetName = txt(etPresetName);
         };
 

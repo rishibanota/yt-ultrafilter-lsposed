@@ -478,8 +478,8 @@ public class UltraResultsOverlay {
                 if (!out.hasMore) {
                     footerSpinner.setVisibility(View.GONE);
                     footerText.setText(displayed.isEmpty() ? "No matching videos found" : "End of results");
-                } else if (displayed.size() < 6 && autoFillEmptyBatches < 3 && !out.cancelled) {
-                    // Automatically fetch more pages if strict filters left screen nearly empty!
+                } else if (displayed.size() < 8 && autoFillEmptyBatches < 6 && !out.cancelled) {
+                    // Automatically dig deeper across waves when strict filters leave screen sparse!
                     autoFillEmptyBatches++;
                     loadMoreBatch(false);
                 } else if (out.newlyAdded.isEmpty() && !out.cancelled) {
@@ -580,7 +580,7 @@ public class UltraResultsOverlay {
         if (!currentSpec.excludeWords.isEmpty())
             addRemovableChip("-" + currentSpec.excludeWords, () -> currentSpec.excludeWords = "");
         if (currentSpec.lastMinutes > 0)
-            addRemovableChip("Last " + currentSpec.lastMinutes + "m", () -> currentSpec.lastMinutes = 0);
+            addRemovableChip("Past " + QueryDslParser.formatAgeMinutes(currentSpec.lastMinutes), () -> currentSpec.lastMinutes = 0);
         if (currentSpec.afterEpochMs > 0)
             addRemovableChip("After " + QueryDslParser.formatIsoShort(currentSpec.afterEpochMs), () -> currentSpec.afterEpochMs = -1);
         if (currentSpec.beforeEpochMs > 0)
@@ -633,8 +633,11 @@ public class UltraResultsOverlay {
                 case 9: cancelFlag.set(true); break;
                 case 10:
                     String info = displayed.size() + " videos shown\n"
-                            + rawResults.size() + " candidates fetched\n"
-                            + (session != null ? "Pages loaded: " + session.pagesFetched + "\nMore available: " + session.hasMore : "");
+                            + rawResults.size() + " unique candidates fetched\n"
+                            + (session != null ? "Pages loaded: " + session.pagesFetched
+                                + "\nDiscovery wave: " + Math.min(session.waveIndex + 1, session.waves.size()) + "/" + session.waves.size()
+                                + (session.waveIndex < session.waves.size() ? " (" + session.waves.get(session.waveIndex).label + ")" : " (done)")
+                                + "\nMore available: " + session.hasMore : "");
                     new AlertDialog.Builder(host, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                             .setTitle("Filter Stats")
                             .setMessage(info)

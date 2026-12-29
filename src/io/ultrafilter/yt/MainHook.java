@@ -301,6 +301,34 @@ public class MainHook implements IXposedHookLoadPackage {
         final EditText etHash = addMiniInput(hostAct, card, "#Hashtags (all required)", "e.g. #rust, #linux");
         final EditText etExcl = addMiniInput(hostAct, card, "Exclude words (-word)", "e.g. reaction compilation ai shorts");
 
+        // One-tap quick date interval pills right inside YouTube's popup!
+        HorizontalScrollView dtScroll = new HorizontalScrollView(hostAct);
+        dtScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout dtRow = new LinearLayout(hostAct);
+        dtRow.setOrientation(LinearLayout.HORIZONTAL);
+        dtRow.setPadding(0, dp(hostAct, 6), 0, dp(hostAct, 2));
+        String[] dtLabels = {"1h", "6h", "24h", "3d", "7d", "14d", "30d", "90d", "1y"};
+        final TextView[] dtBtns = new TextView[dtLabels.length];
+        for (int i = 0; i < dtLabels.length; i++) {
+            final int idx = i;
+            final String lbl = dtLabels[i];
+            TextView b = makeSmallChip(hostAct, lbl, "#252525", "#C8E6FF");
+            b.setOnClickListener(v -> {
+                int mins = QueryDslParser.parseAgeMinutes(lbl);
+                draftHolder[0].lastMinutes = mins;
+                ultraTouched[0] = true;
+                for (int j = 0; j < dtBtns.length; j++) {
+                    styleSmallChip(hostAct, dtBtns[j], j == idx ? "#1D4E89" : "#252525", j == idx ? "#FFFFFF" : "#C8E6FF");
+                }
+                statusBadge.setText("Past " + lbl);
+            });
+            dtBtns[i] = b;
+            dtRow.addView(b);
+            dtRow.addView(space(hostAct, 4));
+        }
+        dtScroll.addView(dtRow);
+        card.addView(dtScroll);
+
         // Inline Date After / Before pickers
         LinearLayout dateRow = new LinearLayout(hostAct);
         dateRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -443,7 +471,7 @@ public class MainHook implements IXposedHookLoadPackage {
         String date = readSpinnerText(sp2).toLowerCase(Locale.ROOT);
         if (spec.lastMinutes == 0 && spec.afterEpochMs < 0) {
             if (date.contains("hour")) spec.lastMinutes = 60;
-            else if (date.contains("today")) spec.lastMinutes = 24 * 60;
+            else if (date.contains("today") || date.contains("24")) spec.lastMinutes = 24 * 60;
             else if (date.contains("week")) spec.lastMinutes = 7 * 24 * 60;
             else if (date.contains("month")) spec.lastMinutes = 30 * 24 * 60;
             else if (date.contains("year")) spec.lastMinutes = 365 * 24 * 60;

@@ -66,14 +66,29 @@ public class InnerTubeClient {
         public boolean cancelled = false;
     }
 
-    /** Persistent pagination session enabling true infinite scrolling via InnerTube continuations. */
+    /** Persistent multi-wave pagination session enabling deep infinite scrolling via InnerTube continuations. */
+    public static class SearchWave {
+        public final String clientName; // "WEB" or "ANDROID"
+        public final String sp;
+        public final String label;
+        public SearchWave(String clientName, String sp, String label) {
+            this.clientName = clientName;
+            this.sp = sp;
+            this.label = label;
+        }
+    }
+
     public static class SearchSession {
         public final FilterSpec spec;
         public final String serverQuery;
         public final String sp;
         public final String hl;
         public final String gl;
+        public final List<SearchWave> waves = new ArrayList<>();
+        public int waveIndex = 0;
         public String continuation = null;
+        public String visitorData = null;
+        public int consecutiveEmptyPages = 0;
         public boolean hasMore = true;
         public int pagesFetched = 0;
         public final Map<String, VideoItem> seen = new LinkedHashMap<>();
@@ -84,6 +99,50 @@ public class InnerTubeClient {
             this.sp = this.spec.buildSpParam();
             this.hl = this.spec.langHl.trim().isEmpty() ? "en" : this.spec.langHl.trim();
             this.gl = this.spec.regionGl.trim().isEmpty() ? "US" : this.spec.regionGl.trim().toUpperCase(Locale.ROOT);
+            buildWaves();
+        }
+
+        private void buildWaves() {
+            Set<String> seenSp = new LinkedHashSet<>();
+            int upload = spec.getSuggestedUploadCode();
+            int type = 0;
+            if (FilterSpec.TYPE_VIDEO.equals(spec.contentType) || FilterSpec.TYPE_NO_LIVE.equals(spec.contentType)
+                    || FilterSpec.TYPE_LIVE.equals(spec.contentType)) type = 1;
+            else if (FilterSpec.TYPE_CHANNEL.equals(spec.contentType)) type = 2;
+            else if (FilterSpec.TYPE_PLAYLIST.equals(spec.contentType)) type = 3;
+
+            // Wave 0: Exact primary request (WEB)
+            waves.add(new SearchWave("WEB", sp, "Primary"));
+            seenSp.add("WEB:" + sp);
+
+            if (spec.useServerHints) {
+                // Wave 1: Sort by Upload Date (finds fresh niche uploads buried by Relevance!)
+                String newestSp = spec.buildSpParamWithOverrides(2, upload, type);
+                if (seenSp.add("WEB:" + newestSp)) waves.add(new SearchWave("WEB", newestSp, "Newest"));
+
+                // Wave 2: Sort by View Count
+                String viewsSp = spec.buildSpParamWithOverrides(3, upload, type);
+                if (seenSp.add("WEB:" + viewsSp)) waves.add(new SearchWave("WEB", viewsSp, "Top Views"));
+
+                // Wave 3: Relax server type to All (client still enforces strict type!)
+                if (type != 0) {
+                    String allTypeSp = spec.buildSpParamWithOverrides(0, upload, 0);
+                    if (seenSp.add("WEB:" + allTypeSp)) waves.add(new SearchWave("WEB", allTypeSp, "All Shelves"));
+                }
+
+                // Wave 4: Broader date bucket (client still enforces exact 7d/30d window!)
+                if (upload > 0 && upload < 5) {
+                    String yearSp = spec.buildSpParamWithOverrides(2, 5, type);
+                    if (seenSp.add("WEB:" + yearSp)) waves.add(new SearchWave("WEB", yearSp, "Deep Archive"));
+                }
+
+                // Wave 5: ANDROID InnerTube client (matches ReVanced YouTube's mobile ranking!)
+                waves.add(new SearchWave("ANDROID", sp, "Mobile Index"));
+                if (upload > 0) {
+                    String andNewest = spec.buildSpParamWithOverrides(2, upload, type);
+                    if (!andNewest.equals(sp)) waves.add(new SearchWave("ANDROID", andNewest, "Mobile Newest"));
+                }
+            }
         }
     }
 
@@ -94,7 +153,7 @@ public class InnerTubeClient {
     }
 
     /**
-     * Fetch the next batch of continuation pages for infinite scrolling.
+     * Fetch the next batch of continuation pages across multi-wave deep discovery.
      * Enriches (Deep Scan / Subs / Captions) ONLY newly fetched candidates.
      */
     public SearchOutput fetchNextBatch(
@@ -112,8 +171,9 @@ public class InnerTubeClient {
             session.hasMore = false;
             return out;
         }
-        if (!session.hasMore) {
+        if (!session.hasMore || session.waveIndex >= session.waves.size()) {
             out.allRaw.addAll(session.seen.values());
+            session.hasMore = false;
             out.hasMore = false;
             return out;
         }
@@ -125,31 +185,46 @@ public class InnerTubeClient {
         boolean doCaps = session.spec.needsCaptions();
         int batchNewMatchedCount = 0;
 
+        String cookieHeader = session.spec.useWebCookies ? readWebCookiesSafe() : "";
+
         try {
-            int allowedPages = Math.max(1, Math.min(6, maxPagesThisBatch));
+            int allowedPages = Math.max(1, Math.min(8, maxPagesThisBatch));
             for (int i = 0; i < allowedPages; i++) {
                 if (cancelFlag.get()) { out.cancelled = true; break; }
-                if (session.pagesFetched > 0 && (session.continuation == null || session.continuation.isEmpty())) {
+                if (session.waveIndex >= session.waves.size()) {
                     session.hasMore = false;
                     break;
                 }
 
+                SearchWave wave = session.waves.get(session.waveIndex);
                 if (listener != null) {
                     listener.onProgress(session.pagesFetched == 0 ? "Loading…" : "Loading more…", out.matched, session.seen.size());
                 }
 
                 JSONObject body = new JSONObject();
-                body.put("context", buildWebContext(session.hl, session.gl));
+                body.put("context", "ANDROID".equals(wave.clientName)
+                        ? buildAndroidContext(session.hl, session.gl, session.visitorData)
+                        : buildWebContext(session.hl, session.gl, session.visitorData));
                 if (session.continuation == null || session.continuation.isEmpty()) {
                     body.put("query", session.serverQuery);
-                    if (!session.sp.isEmpty()) body.put("params", session.sp);
+                    if (wave.sp != null && !wave.sp.isEmpty()) body.put("params", wave.sp);
                 } else {
                     body.put("continuation", session.continuation);
                 }
 
-                String resp = httpPostJson(SEARCH_URL, body.toString(), session.hl, session.gl);
+                String resp = httpPostJson(SEARCH_URL, body.toString(), session.hl, session.gl,
+                        wave.clientName, session.visitorData, cookieHeader);
                 JSONObject json = new JSONObject(resp);
                 session.pagesFetched++;
+
+                // Capture visitorData so YouTube keeps a consistent session across deep continuations
+                if (session.visitorData == null || session.visitorData.isEmpty()) {
+                    JSONObject rc = json.optJSONObject("responseContext");
+                    if (rc != null) {
+                        String vd = rc.optString("visitorData", "");
+                        if (!vd.isEmpty()) session.visitorData = vd;
+                    }
+                }
 
                 List<VideoItem> pageItems = new ArrayList<>();
                 String[] nextCont = new String[]{null};
@@ -176,11 +251,17 @@ public class InnerTubeClient {
                     }
                 }
 
-                // Avoid getting stuck if YouTube returns the exact same continuation token
+                if (newOnThisPage == 0) session.consecutiveEmptyPages++;
+                else session.consecutiveEmptyPages = 0;
+
+                // Advance to next discovery wave only when current wave truly ends (null/dup token OR 3 empty pages in a row)
                 String nc = nextCont[0];
-                if (nc == null || nc.isEmpty() || nc.equals(session.continuation) || newOnThisPage == 0) {
+                boolean waveEnded = (nc == null || nc.isEmpty() || nc.equals(session.continuation) || session.consecutiveEmptyPages >= 3);
+                if (waveEnded) {
+                    session.waveIndex++;
                     session.continuation = null;
-                    session.hasMore = false;
+                    session.consecutiveEmptyPages = 0;
+                    session.hasMore = (session.waveIndex < session.waves.size());
                 } else {
                     session.continuation = nc;
                     session.hasMore = true;
@@ -206,6 +287,10 @@ public class InnerTubeClient {
                 out.error = "Unable to load results: " + e.getMessage();
                 return out;
             }
+            // On transient wave error, step to next wave gracefully instead of aborting everything
+            session.waveIndex++;
+            session.continuation = null;
+            session.hasMore = (session.waveIndex < session.waves.size());
         }
 
         // Parallel enrichment ONLY for newly discovered candidates in this batch
@@ -827,28 +912,72 @@ public class InnerTubeClient {
         return v;
     }
 
-    private static JSONObject buildWebContext(String hl, String gl) throws Exception {
+    private static JSONObject buildWebContext(String hl, String gl, String visitorData) throws Exception {
         JSONObject ctx = new JSONObject();
         JSONObject client = new JSONObject();
         client.put("clientName", "WEB");
         client.put("clientVersion", "2.20261201.00.00");
         client.put("hl", hl);
         client.put("gl", gl);
+        if (visitorData != null && !visitorData.isEmpty()) client.put("visitorData", visitorData);
         ctx.put("client", client);
         return ctx;
     }
 
+    private static JSONObject buildWebContext(String hl, String gl) throws Exception {
+        return buildWebContext(hl, gl, null);
+    }
+
+    private static JSONObject buildAndroidContext(String hl, String gl, String visitorData) throws Exception {
+        JSONObject ctx = new JSONObject();
+        JSONObject client = new JSONObject();
+        client.put("clientName", "ANDROID");
+        client.put("clientVersion", "20.40.45");
+        client.put("androidSdkVersion", 29);
+        client.put("hl", hl);
+        client.put("gl", gl);
+        if (visitorData != null && !visitorData.isEmpty()) client.put("visitorData", visitorData);
+        ctx.put("client", client);
+        return ctx;
+    }
+
+    private static String readWebCookiesSafe() {
+        try {
+            String c = android.webkit.CookieManager.getInstance().getCookie("https://www.youtube.com");
+            return c != null ? c : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     private static String httpPostJson(String urlStr, String jsonBody, String hl, String gl) throws Exception {
+        return httpPostJson(urlStr, jsonBody, hl, gl, "WEB", null, "");
+    }
+
+    private static String httpPostJson(String urlStr, String jsonBody, String hl, String gl,
+                                       String clientName, String visitorData, String cookies) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(10000);
         conn.setReadTimeout(15000);
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-        conn.setRequestProperty("User-Agent", USER_AGENT);
+        boolean isAndroid = "ANDROID".equals(clientName);
+        conn.setRequestProperty("User-Agent", isAndroid
+                ? "com.google.android.youtube/20.40.45 (Linux; U; Android 10) gzip"
+                : USER_AGENT);
         conn.setRequestProperty("Accept-Encoding", "gzip");
         conn.setRequestProperty("Accept-Language", hl + "-" + gl + "," + hl + ";q=0.9,en;q=0.8");
         conn.setRequestProperty("Origin", "https://www.youtube.com");
+        conn.setRequestProperty("Referer", "https://www.youtube.com/");
+        conn.setRequestProperty("X-YouTube-Client-Name", isAndroid ? "3" : "1");
+        conn.setRequestProperty("X-YouTube-Client-Version", isAndroid ? "20.40.45" : "2.20261201.00.00");
+        if (visitorData != null && !visitorData.isEmpty()) {
+            conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
+        }
+        if (cookies != null && !cookies.isEmpty()) {
+            conn.setRequestProperty("Cookie", cookies);
+        }
         try (OutputStream os = conn.getOutputStream()) {
             os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
         }

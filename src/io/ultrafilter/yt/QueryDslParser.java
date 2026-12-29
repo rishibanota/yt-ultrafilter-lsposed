@@ -120,7 +120,8 @@ public class QueryDslParser {
                     case "caption":
                     case "transcript": addUnique(capList, val); continue;
                     case "regex": f.regexPattern = val; continue;
-                    case "after": {
+                    case "after":
+                    case "since": {
                         long ms = parseDateTime(val, false);
                         if (ms > 0) f.afterEpochMs = ms;
                         continue;
@@ -130,7 +131,9 @@ public class QueryDslParser {
                         if (ms > 0) f.beforeEpochMs = ms;
                         continue;
                     }
-                    case "last": {
+                    case "last":
+                    case "past":
+                    case "within": {
                         int min = parseAgeMinutes(val);
                         if (min > 0) f.lastMinutes = min;
                         continue;
@@ -381,19 +384,31 @@ public class QueryDslParser {
 
     public static int parseAgeMinutes(String s) {
         if (s == null) return 0;
-        String t = s.trim().toLowerCase(Locale.ROOT);
-        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(min|m|hr|h|day|d|wk|w|mo|yr|y)?").matcher(t);
+        String t = s.trim().toLowerCase(Locale.ROOT)
+                .replace("past", "")
+                .replace("last", "")
+                .replace("within", "")
+                .replace(",", "")
+                .trim();
+        if (t.isEmpty()) return 0;
+        // Support shorthand like 1k, 2k, 4k minutes (if user previously typed raw minutes)
+        if (t.matches("^\\d+(?:\\.\\d+)?k$")) {
+            return (int) Math.round(Double.parseDouble(t.substring(0, t.length() - 1)) * 1000.0);
+        }
+        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(months?|mos?|weeks?|wks?|days?|hours?|hrs?|minutes?|mins?|years?|yrs?|mo|w|d|h|m|y)?").matcher(t);
         if (!m.find()) return 0;
         double n = Double.parseDouble(m.group(1));
-        String unit = m.group(2) == null ? "h" : m.group(2);
-        if (unit.startsWith("min")) return (int) Math.round(n);
-        if (unit.equals("m")) return (int) Math.round(n);
-        if (unit.startsWith("h")) return (int) Math.round(n * 60);
-        if (unit.startsWith("d")) return (int) Math.round(n * 1440);
-        if (unit.startsWith("w")) return (int) Math.round(n * 10080);
-        if (unit.startsWith("mo")) return (int) Math.round(n * 43200);
-        if (unit.startsWith("y")) return (int) Math.round(n * 525600);
-        return (int) Math.round(n * 60);
+        if (n <= 0) return 0;
+        String unit = m.group(2);
+        // Bare number with no unit = minutes (preserves backward compatibility with "1440", "60", "360")
+        if (unit == null || unit.isEmpty()) return (int) Math.round(n);
+        if (unit.startsWith("mo")) return (int) Math.round(n * 43200.0);
+        if (unit.startsWith("min") || unit.equals("m")) return (int) Math.round(n);
+        if (unit.startsWith("h")) return (int) Math.round(n * 60.0);
+        if (unit.startsWith("d")) return (int) Math.round(n * 1440.0);
+        if (unit.startsWith("w")) return (int) Math.round(n * 10080.0);
+        if (unit.startsWith("y")) return (int) Math.round(n * 525600.0);
+        return (int) Math.round(n);
     }
 
     public static long parseHumanCount(String s) {
@@ -496,7 +511,7 @@ public class QueryDslParser {
         return t;
     }
 
-    private static String formatAgeMinutes(int min) {
+    public static String formatAgeMinutes(int min) {
         if (min % 525600 == 0) return (min / 525600) + "y";
         if (min % 43200 == 0) return (min / 43200) + "mo";
         if (min % 10080 == 0) return (min / 10080) + "w";
